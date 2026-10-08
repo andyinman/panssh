@@ -1,19 +1,14 @@
-# bash completion script for panssh
+# Bash completion script for panssh.
+# This file provides support for completion of site and environment
+# when launching PanSSH, e.g. as: panssh sitename.dev.
+# Completion for the connected remote site is handled elsewhere.
 
-# Linux locations for this file:
+# Suitable locations for this file include:
 #   /usr/local/share/bash-completion/completions/
-#   /usr/share/bash-completion/completions/
-#   /usr/local/etc/bash_completion.d/
 #   $HOME/.local/share/bash-completion/completions/
 
-# MacOS locations for this file:
-#   /opt/homebrew/etc/bash_completion.d
-#   /usr/local/etc/bash_completion.d
-#   /usr/local/share/bash-completion/completions/
-#   /usr/share/bash-completion/completions/
-#
-#   Dependency: brew install bash-completion
-#           or: brew install bash-completion@2
+#   For MacOS: brew install bash-completion
+#          or: brew install bash-completion@2
 
 _panssh_completions() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
