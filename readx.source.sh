@@ -82,9 +82,37 @@ _readx_override_completions() {
   done < <(complete -p)
 }
 
+# Remove shell quoting (quotes and backslashes) from a word as typed.
+# An unmatched quote is allowed, since the word may be incomplete.
+_readx_dequote() {
+  local str="$1" char out="" quote="" i
+
+  for (( i = 0; i < ${#str}; i++ )); do
+    char="${str:i:1}"
+    if [[ -n "$quote" ]]; then
+      # Inside quotes.
+      if [[ "$char" == "$quote" ]]; then
+        quote=""
+      elif [[ "$quote" == '"' && "$char" == '\' && "${str:i+1:1}" == [\"\\\$\`] ]]; then
+        out+="${str:i+1:1}"; (( i++ ))
+      else
+        out+="$char"
+      fi
+    elif [[ "$char" == [\"\'] ]]; then
+      quote="$char"
+    elif [[ "$char" == '\' ]]; then
+      (( i++ )); out+="${str:i:1}"
+    else
+      out+="$char"
+    fi
+  done
+
+  printf '%s' "$out"
+}
+
 # File and directory name completion.
 _readx_complete() {
-  local partial results
+  local partial path prefix="" cd_home="" i
 
   (( COMP_CWORD >= 0 )) && partial="${COMP_WORDS[COMP_CWORD]}"
 
@@ -92,21 +120,40 @@ _readx_complete() {
   && [[ "$partial" == "$_READX_PARTIAL_LAST" ]]; then
     # The partial matches the last completion - reuse cached results.
     COMPREPLY=( "${_READX_RESULTS_LAST[@]}" )
-  else
-    # Use ls -AdLpv1 to list completions (dirs have trailing slashes).
-    results=$(_readx_exec "ls -AdLpv1 \"$partial\"* 2>/dev/null")
-    COMPREPLY=( $(printf "%s\n" "$results") )
-
-    _READX_PARTIAL_LAST="$partial"
-    _READX_RESULTS_LAST=( "${COMPREPLY[@]}" )
+    return
   fi
+
+  # Get the path as typed, without shell quoting.
+  path=$(_readx_dequote "$partial")
+
+  # For a path starting with ~/ list relative to the remote home directory.
+  if [[ "$path" == "~/"* ]]; then
+    prefix="~/"
+    path="${path#"~/"}"
+    cd_home="cd ~ && "
+  fi
+
+  # Use ls -AdLpv1 to list completions (dirs have trailing slashes), one per
+  # line. The path is quoted so that it is never interpreted by the remote shell.
+  mapfile -t COMPREPLY < <(
+    _readx_exec "${cd_home}ls -AdLpv1 -- $(printf '%q' "$path")* 2>/dev/null"
+  )
+
+  # Restore any ~/ prefix.
+  for i in "${!COMPREPLY[@]}"; do
+    COMPREPLY[i]="$prefix${COMPREPLY[i]}"
+  done
+
+  _READX_PARTIAL_LAST="$partial"
+  _READX_RESULTS_LAST=( "${COMPREPLY[@]}" )
 }
 
 # Run the given command on the remote host.
 # READX_EXEC, REMOTE_ENV and CWD should be set by the parent script.
+# Stdin is /dev/null, so that ssh can't consume keys typed meanwhile.
 _readx_exec() {
-    local cmd=$(printf '%q' "export $REMOTE_ENV && cd $CWD && $1")
-    eval "$( printf "$READX_EXEC" "$cmd" )"
+    local cmd=$(printf '%q' "export $REMOTE_ENV && cd $(printf '%q' "$CWD") && $1")
+    eval "$( printf "$READX_EXEC" "$cmd" )" </dev/null
     return $?
 }
 
