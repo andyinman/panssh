@@ -140,7 +140,7 @@ if [[ $# -gt 1 ]] || ! [ -t 0 ]; then
     else
         cmd=$(cat)
     fi
-    ssh_exec "$REMOTE_ENV; $cmd"
+    ssh_exec "export $REMOTE_ENV; $cmd"
     exit $?
 fi
 
