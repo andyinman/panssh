@@ -113,7 +113,7 @@ cleanup() {
 
     if (( INTERACTIVE_MODE == 1 )); then
         # Remove remote temporary files, save command history.
-        ssh_exec "rm -f $REMOTE_CWD_FILE $REMOTE_PID_FILE"
+        ssh_exec "rm -f \"$REMOTE_CWD_FILE\" \"$REMOTE_PID_FILE\""
         history -a
     fi
 
@@ -166,11 +166,11 @@ ssh_exec_track() {
     # Run setup and main commands. Write PID and CWD to files on remote.
     ssh_exec "
         $setup_cmd
-        echo \$\$ > $REMOTE_PID_FILE
+        echo \$\$ > \"$REMOTE_PID_FILE\"
         bash -c \"exit $status\"
         $cmd
         status=\$?
-        echo \$PWD > $REMOTE_CWD_FILE
+        echo \"\$PWD\" > \"$REMOTE_CWD_FILE\"
         exit \$status
     "
     status=$?
@@ -179,13 +179,13 @@ ssh_exec_track() {
     # so we attempt to terminate the remote sub-process anyway.
     # Then retrieve and output the final working directory.
     REMOTE_CWD=$(ssh_exec "
-        pid=\$(<$REMOTE_PID_FILE)
+        pid=\$(<\"$REMOTE_PID_FILE\")
         kill -TERM \$pid 2>/dev/null
 
-        if [[ -f $REMOTE_CWD_FILE ]]; then
-            cat $REMOTE_CWD_FILE
+        if [[ -f \"$REMOTE_CWD_FILE\" ]]; then
+            cat \"$REMOTE_CWD_FILE\"
         else
-            echo $REMOTE_CWD
+            echo $(printf '%q' "$REMOTE_CWD")
         fi
     ")
 
@@ -473,8 +473,8 @@ interactive() {
     local cmd
 
     # Basic environment checks.
-    if ssh_exec "cd $current_dir"; then
-        if ssh_exec "[ -w $current_dir ]"; then
+    if ssh_exec "cd $(printf '%q' "$current_dir")"; then
+        if ssh_exec "[ -w $(printf '%q' "$current_dir") ]"; then
             echo -e "🟡 $current_dir directory is writable (SFTP mode)\n" >&2
         else
             echo -e "🚫 $current_dir directory is read-only (Git mode)\n" >&2
@@ -566,7 +566,7 @@ interactive() {
             if (( auto_ls == 0 )); then
                 echo "✅ auto-ls enabled" >&2
                 auto_ls=1
-                ssh_exec "cd \"$current_dir\" && ls -pC --group-directories-first"
+                ssh_exec "cd $(printf '%q' "$current_dir") && ls -pC --group-directories-first"
             else
                 echo "🚫 auto-ls disabled" >&2
                 auto_ls=0
@@ -576,7 +576,7 @@ interactive() {
 
         # Execute a remote command:
         # Run the command with our environment, current directory and correct initial value for $?
-        ssh_exec_track "export $REMOTE_ENV; cd \"$current_dir\"" "$cmd" "$current_status"
+        ssh_exec_track "export $REMOTE_ENV; cd $(printf '%q' "$current_dir")" "$cmd" "$current_status"
         current_status="$?"
 
         # Check whether the command changed the current directory.
@@ -585,7 +585,7 @@ interactive() {
 
             # Automatic directory listing if enabled.
             if (( auto_ls == 1 )); then
-                ssh_exec "cd \"$current_dir\" && ls -pC --group-directories-first"
+                ssh_exec "cd $(printf '%q' "$current_dir") && ls -pC --group-directories-first"
             fi
         fi
 
