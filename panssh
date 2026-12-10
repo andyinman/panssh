@@ -37,7 +37,9 @@ SSH_OPTIONS=(
   -o LogLevel=info
   -o Port="$SSH_PORT"
   -o StrictHostKeyChecking=accept-new
-  -o UserKnownHostsFile="$STORAGE_DIR/known_hosts"
+  # ssh splits this value on whitespace and expands % tokens, so quote it
+  # and escape any % as %%.
+  -o UserKnownHostsFile="\"${STORAGE_DIR//\%/%%}/known_hosts\""
 )
 
 # Location of this script.
