@@ -285,6 +285,50 @@ puts "\nExiting..."; sleep 1
 send_cmd "exit" "Connection to $host closed." "1"
 puts "\nPanSSH interactive test complete."
 
+# -------------------------------
+# Unusual HOME directory (containing a space and %)
+# -------------------------------
+
+set real_home $env(HOME)
+set odd_home "/tmp/panssh test 100%"
+file delete -force $odd_home
+file mkdir $odd_home
+file copy "$real_home/.panssh.sites" "$odd_home/.panssh.sites"
+set env(HOME) $odd_home
+
+set PROMPT [exec bash tests/get-prompt.sh $site $environment /code]
+spawn ./panssh $host
+expect -timeout 30 "Connected to $host" {
+    set connected 1
+} "Failed to connect" {
+    set connected 0
+} timeout {
+    set connected 0
+}
+check $connected "Unusual HOME: connects"
+
+if {$connected} {
+    await $PROMPT 5
+    set dirpath "/tmp/panssh-test-home"
+    send_cmd "mkdir -p $dirpath && touch $dirpath/home-file.tmp && echo _OK1_" "_OK1_" 5
+
+    # Tab-completion.
+    completion_check "test -f $dirpath/home-fi" "Unusual HOME: tab-completion"
+
+    # File transfer, remote to local.
+    exec mkdir -p $dirpath
+    send_cmd ".copy $dirpath/home-file.tmp local:$dirpath/" "" 8
+    check [file exists "$dirpath/home-file.tmp"] "Unusual HOME: .copy remote to local"
+
+    # Clean up.
+    exec rm -rf $dirpath
+    send_cmd "rm -rf $dirpath && echo _OK2_" "_OK2_"
+    send_cmd "exit" "Connection to $host closed." 5
+}
+
+set env(HOME) $real_home
+file delete -force $odd_home
+
 if {$FAILURES > 0} {
     puts "\n❌ $FAILURES check(s) failed."
     exit 1
