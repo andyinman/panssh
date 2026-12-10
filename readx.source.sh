@@ -7,6 +7,15 @@
   exit 1
 }
 
+# Some systems (e.g. Debian/Ubuntu) read /etc/bash.bashrc even with --init-file,
+# and that may install prompt hooks which write to stdout (e.g. VTE terminal
+# integration on Ubuntu 26.04). Our stdout is captured by the parent script,
+# so: disable such hooks, keep the real stdout on fd 3 for the result only,
+# and send any other output to the terminal.
+unset PROMPT_COMMAND PS0
+trap - DEBUG
+exec 3>&1 1>&2
+
 # Find and include the bash_completion script.
 _readx_include_bash_completion() {
   # Detect OS type
@@ -105,7 +114,7 @@ _readx_exec() {
 _readx_enter() {
   local status="$?"
   history -s "$READLINE_LINE"
-  echo "$READLINE_LINE"
+  echo "$READLINE_LINE" >&3
   exit $status 2>/dev/null
 }
 
