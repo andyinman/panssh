@@ -490,7 +490,9 @@ interactive() {
         if [[ -n "$READX_PATH" ]]; then
             # readx is available - use it for command input.
 
-            export READX_EXEC="ssh "${SSH_OPTIONS[@]}" "$USER@$HOST" 'echo %s | bash'"
+            # Remote command template for readx: each word quoted for eval,
+            # with %s as placeholder for the command.
+            export READX_EXEC="$(printf '%q ' ssh "${SSH_OPTIONS[@]}" "$USER@$HOST")'echo %s | bash'"
             export REMOTE_ENV CWD="$current_dir"
             export READX_PROMPT="${prompt_ps1/_CWD_/$current_dir}"
             export READX_FIRST_TIME="${READX_FIRST_TIME:-1}"

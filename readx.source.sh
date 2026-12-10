@@ -150,10 +150,12 @@ _readx_complete() {
 
 # Run the given command on the remote host.
 # READX_EXEC, REMOTE_ENV and CWD should be set by the parent script.
+# The command replaces the last %s in READX_EXEC (not used as a printf format,
+# since it may contain other % characters).
 # Stdin is /dev/null, so that ssh can't consume keys typed meanwhile.
 _readx_exec() {
     local cmd=$(printf '%q' "export $REMOTE_ENV && cd $(printf '%q' "$CWD") && $1")
-    eval "$( printf "$READX_EXEC" "$cmd" )" </dev/null
+    eval "${READX_EXEC%\%s*}$cmd${READX_EXEC##*%s}" </dev/null
     return $?
 }
 
