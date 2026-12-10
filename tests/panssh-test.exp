@@ -6,8 +6,9 @@
 # Helper procedures
 # -------------------------------
 
-proc await {expected {limit 5}} {
-    expect -timeout $limit $expected {
+# Await expected output. Mode is -gl (glob pattern, default) or -ex (exact).
+proc await {expected {limit 5} {mode -gl}} {
+    expect -timeout $limit $mode $expected {
         #puts "\n✅ Found `$expected`"
     } timeout {
         puts "\n❌ Timeout ($limit) awaiting: `$expected`"
@@ -25,8 +26,9 @@ proc send_cmd {cmd {expected ""} {limit 1} {sleep 0}} {
         # @todo Only need this when using READX.
         # Prompt and command is echoed to stdout in panssh main script.
         # We consume that output here (twice!)
-        await $PROMPT 1; await $cmd 1
-        await $PROMPT 1; await $cmd 1
+        # The command is matched exactly, so may contain glob characters.
+        await $PROMPT 1; await $cmd 1 -ex
+        await $PROMPT 1; await $cmd 1 -ex
 
         # Sometimes needed.
         sleep $sleep
@@ -57,10 +59,25 @@ proc check {ok description} {
 # Markers are split with "" so that the echoed command line doesn't match.
 proc remote_check {condition description} {
     global PROMPT
-    set cmd "if $condition; then echo _T\"\"RUE_; else echo _F\"\"ALSE_; fi"
-    send "$cmd\r"
-    # The echoed command line can't match the markers, so no need to consume it.
-    expect -timeout 5 "_TRUE_" {
+    send "if $condition; then echo _T\"\"RUE_; else echo _F\"\"ALSE_; fi\r"
+    await_marker $description
+}
+
+# Non-fatal check of tab-completion: type $typed, press TAB, then check that
+# the completed command line succeeds, e.g. typed "test -f /tmp/my-fi"
+proc completion_check {typed description} {
+    send "$typed\t"
+    # Allow time for the completion's remote call to finish.
+    sleep 3
+    send " && echo _T\"\"RUE_ || echo _F\"\"ALSE_\r"
+    await_marker $description
+}
+
+# Await _TRUE_ or _FALSE_ output, report the check result, await the prompt.
+# The echoed command line can't match the markers, so no need to consume it.
+proc await_marker {description} {
+    global PROMPT
+    expect -timeout 8 "_TRUE_" {
         check 1 $description
     } "_FALSE_" {
         check 0 $description
@@ -108,9 +125,56 @@ proc test_file_transfer { } {
     send_cmd ".rsync -t -v local:$filepath $filepath" "" 8
     remote_check "\[ -f $filepath \]" ".rsync with multiple options, local to remote"
 
+    # Copy a file with a space in its name, quoted, from remote to local.
+    send_cmd "touch \"$dirpath/my file.tmp\" && echo _OK9_" "_OK9_"
+    send_cmd ".copy \"$dirpath/my file.tmp\" local:$dirpath/" "" 8
+    check [file exists "$dirpath/my file.tmp"] \
+        ".copy quoted file name with space, remote to local"
+
+    # Copy a file with a space in its name, backslash-escaped, local to remote.
+    send_cmd ".copy local:$dirpath/my\\ file.tmp $dirpath/copied\\ file.tmp" "" 8
+    remote_check "\[ -f \"$dirpath/copied file.tmp\" \]" \
+        ".copy escaped file name with space, local to remote"
+
     # Finish: Remove local and remote test directories and files.
     exec rm -rf $dirpath
     send_cmd "rm -rf $dirpath && echo _OK10_" "_OK10_"
+}
+
+# Test tab-completion of remote file names.
+proc test_completion { } {
+    global PROMPT site environment
+
+    set dirpath "/tmp/panssh-test-completion"
+    set subdir "$dirpath/dir one"
+
+    # Set up remote files.
+    send_cmd "mkdir -p \"$subdir\" && echo _OK1_" "_OK1_"
+    send_cmd "touch \"$dirpath/my file.tmp\" \"$subdir/inner-file.tmp\" && echo _OK2_" "_OK2_"
+    send_cmd "touch ~/panssh-tilde-test.tmp && echo _OK3_" "_OK3_"
+
+    # File name containing a space.
+    completion_check "test -f $dirpath/my" "Tab-complete file name with space"
+
+    # Path starting with ~/
+    completion_check "test -f ~/panssh-tilde" "Tab-complete path starting with ~/"
+
+    # Typed text must not be executed on the remote during completion.
+    # Ctrl-U clears the line after completion, so it isn't executed on ENTER.
+    send "echo x`touch\${IFS}$dirpath/injected`\t"
+    sleep 3
+    send "\x15"
+    remote_check "! \[ -e $dirpath/injected \]" \
+        "Tab-completion does not execute typed text"
+
+    # Current directory containing a space.
+    set PROMPT [exec bash tests/get-prompt.sh $site $environment $subdir]
+    send_cmd "cd \"$subdir\" && echo _OK4_" "_OK4_"
+    completion_check "test -f inner" "Tab-complete in directory with space"
+
+    # Clean up, return to /code.
+    set PROMPT [exec bash tests/get-prompt.sh $site $environment /code]
+    send_cmd "cd /code && rm -rf $dirpath ~/panssh-tilde-test.tmp && echo _OK5_" "_OK5_"
 }
 
 # -------------------------------
@@ -173,6 +237,9 @@ send_cmd "pwd" "/code"
 
 # --- File transfer between local and remote ---
 test_file_transfer
+
+# --- Tab-completion of remote file names ---
+test_completion
 
 # --- .help and .ls commands ---
 send_cmd ".help" "Command aliases:"
