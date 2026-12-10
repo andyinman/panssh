@@ -41,33 +41,76 @@ proc send_cmd {cmd {expected ""} {limit 1} {sleep 0}} {
     await $PROMPT $limit
 }
 
+# Non-fatal check: report result, count failures (reported at the end).
+set FAILURES 0
+proc check {ok description} {
+    global FAILURES
+    if {$ok} {
+        puts "\n✅ $description"
+    } else {
+        puts "\n❌ FAILED: $description"
+        incr FAILURES
+    }
+}
+
+# Non-fatal check of a condition on the remote, e.g. {[ -f /tmp/x ]}
+# Markers are split with "" so that the echoed command line doesn't match.
+proc remote_check {condition description} {
+    global PROMPT
+    set cmd "if $condition; then echo _T\"\"RUE_; else echo _F\"\"ALSE_; fi"
+    send "$cmd\r"
+    # The echoed command line can't match the markers, so no need to consume it.
+    expect -timeout 5 "_TRUE_" {
+        check 1 $description
+    } "_FALSE_" {
+        check 0 $description
+    } timeout {
+        puts "\n❌ Timeout awaiting result for: $description"
+        exit 1
+    }
+    await $PROMPT 2
+}
+
 # Test file transfer between local and remote.
 proc test_file_transfer { } {
 
     set dirpath "/tmp/panssh-test"
     set filepath "$dirpath/panssh-test.tmp"
+    set filepath2 "$dirpath/panssh-test2.tmp"
 
-    # Create/check remote test directory and create file.
+    # Create/check remote test directory and create files.
     send_cmd "mkdir -p $dirpath && echo _OK1_" "_OK1_"
-    send_cmd "touch $filepath && echo _OK2_" "_OK2_"
+    send_cmd "touch $filepath $filepath2 && echo _OK2_" "_OK2_"
 
-    # Set up local: test directory without test file.
+    # Set up local: empty test directory.
+    exec rm -rf $dirpath
     exec mkdir -p $dirpath
-    exec rm -f $filepath
 
     # Copy test file from remote to local.
     send_cmd ".copy $filepath local:$filepath" "" 8
+    check [file exists $filepath] ".copy single file from remote to local"
     # Delete remote test file.
     send_cmd "rm $filepath && echo _OK4_" "_OK4_"
 
     # Copy test file from local to remote.
     send_cmd ".copy local:$filepath $filepath" "" 8
-    # Delete remote test file.
-    send_cmd "rm $filepath && echo _OK6_" "_OK6_"
+    remote_check "\[ -f $filepath \]" ".copy single file from local to remote"
+
+    # Copy multiple files from remote to local.
+    exec rm -f $filepath $filepath2
+    send_cmd "touch $filepath && echo _OK7_" "_OK7_"
+    send_cmd ".copy $filepath $filepath2 local:$dirpath/" "" 8
+    check [expr {[file exists $filepath] && [file exists $filepath2]}] \
+        ".copy multiple files from remote to local"
+
+    # Run .rsync with multiple separate options, local to remote.
+    send_cmd "rm -f $filepath $filepath2 && echo _OK8_" "_OK8_"
+    send_cmd ".rsync -t -v local:$filepath $filepath" "" 8
+    remote_check "\[ -f $filepath \]" ".rsync with multiple options, local to remote"
 
     # Finish: Remove local and remote test directories and files.
-    exec rm -f $filepath; exec rmdir $dirpath
-    send_cmd "rmdir $dirpath && echo _OK7_" "_OK7_"
+    exec rm -rf $dirpath
+    send_cmd "rm -rf $dirpath && echo _OK10_" "_OK10_"
 }
 
 # -------------------------------
@@ -89,16 +132,38 @@ set editor "editor-test.sh"
 set script_dir [file dirname [info script]]
 set env(EDITOR) [file join $script_dir $editor]
 
+# Use our ssh wrapper, which ignores ~/.ssh/config (see tests/bin/ssh).
+set env(PATH) "[file normalize [file join $script_dir bin]]:$env(PATH)"
+
+# Debug: log all output to stdout
+log_user 1
+
+# ----- Non-interactive tests -----
+
+# --- Remote environment variables are exported to child processes ---
+set status [catch {exec ./panssh $host {printenv XDG_CACHE_HOME WP_CLI_CACHE_DIR}} output]
+puts "\nprintenv output: $output"
+check [expr {$status == 0 && [llength [split $output "\n"]] == 2}] \
+    "Non-interactive: XDG_CACHE_HOME and WP_CLI_CACHE_DIR are exported"
+
+# --- Failed connection gives non-zero exit status ---
+spawn ./panssh $site.nosuchenv
+expect -timeout 30 "Failed to connect" {} timeout {}
+expect -timeout 30 eof {} timeout {
+    puts "\n❌ Timeout awaiting exit after failed connection"
+    exit 1
+}
+lassign [wait] pid sid os_error status
+check [expr {$os_error == 0 && $status != 0}] \
+    "Failed connection exits with non-zero status (got $status)"
+
+# ----- Interactive tests -----
+
 set cwd "/code"
 set PROMPT [exec bash tests/get-prompt.sh $site $environment $cwd]
 
 set timeout 5
 spawn ./panssh $host
-
-# Debug: log all output to stdout
-log_user 1
-
-# ----- Tests -----
 
 # --- Welcome message and initial prompt ---
 send_cmd "" "PanSSH 1.3.3: Connected to $host" 5
@@ -152,3 +217,9 @@ puts "\nExiting..."; sleep 1
 
 send_cmd "exit" "Connection to $host closed." "1"
 puts "\nPanSSH interactive test complete."
+
+if {$FAILURES > 0} {
+    puts "\n❌ $FAILURES check(s) failed."
+    exit 1
+}
+puts "\n✅ All checks passed."

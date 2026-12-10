@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+# ssh wrapper for PanSSH automated tests.
+#
+# Ignores the user's ~/.ssh/config so that only the options PanSSH passes
+# itself take effect (otherwise e.g. a "Port 2222" entry for *.drush.in can
+# hide bugs). Set PANSSH_TEST_SSH_CONFIG to use a specific config file instead.
+
+# Remove this script's directory from PATH, to find the real ssh.
+dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PATH=":$PATH:"
+PATH="${PATH//:$dir:/:}"
+PATH="${PATH#:}"; PATH="${PATH%:}"
+
+exec ssh -F "${PANSSH_TEST_SSH_CONFIG:-/dev/null}" "$@"

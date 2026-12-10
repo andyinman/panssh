@@ -192,17 +192,8 @@ ssh_exec_track() {
 
 # --- File transfer between local and host ---
 transfer_file() {
-    # Standard scp fails under Lando, reason unknown.
-    # Until resolved, we use rsync as a workaround.
-    if [[ $LANDO != "ON" ]]; then
-#        scp -pq "${SSH_OPTIONS[@]}" "$1" "$2"
-        #rsync -t -e "ssh ${SSH_OPTIONS[@]}" "$1" "$2"
-        rsync_exec "-t" "$1" "$2"
-    else
-        rsync -t -e "ssh ${SSH_OPTIONS[@]}" "$1" "$2"
-        # rsync_exec "${rsync_opts[@]}" "${paths[@]}" "$target"
-    fi
-    return $?
+    # We use rsync rather than scp, since scp fails under Lando (reason unknown).
+    rsync_exec -t "$1" "$2"
 }
 
 # --- Launch local text editor ---
@@ -302,15 +293,16 @@ edit_file() {
 }
 
 # --- Execute rsync ---
+# Usage: rsync_exec [rsync options...] <source>... <target>
 rsync_exec() {
+    # rsync takes the remote shell command as a single string, which it splits
+    # itself (honouring quotes), so single-quote each of our SSH options.
+    local ssh_command="ssh" opt
+    for opt in "${SSH_OPTIONS[@]}"; do
+        ssh_command+=" '$opt'"
+    done
 
-    local rsync_opts=$1
-    local sources=$2
-    local target=$3
-    local ssh_command=(ssh "${SSH_OPTIONS[@]}")
-
-    rsync "${rsync_opts[@]}" -e "$ssh_command" "${sources[@]}" "$target"
-    return $?
+    rsync -e "$ssh_command" "$@"
 }
 
 # --- Resolve path as either local or remote ---
