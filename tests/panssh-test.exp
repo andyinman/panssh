@@ -146,7 +146,8 @@ proc test_completion { } {
     global PROMPT site environment
 
     set dirpath "/tmp/panssh-test-completion"
-    set subdir "$dirpath/dir one"
+    # Two spaces: checks that the remote current directory is tracked exactly.
+    set subdir "$dirpath/dir  one"
 
     # Set up remote files.
     send_cmd "mkdir -p \"$subdir\" && echo _OK1_" "_OK1_"
