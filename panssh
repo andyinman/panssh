@@ -374,8 +374,9 @@ interactive() {
     local status
 
     # First, check that we can connect successfully.
-    if ! ssh_exec "exit"; then
-        status=$?
+    ssh_exec "exit"
+    status=$?
+    if (( status != 0 )); then
         echo -e "\n$PANSSH_VERSION: Failed to connect to $SITE_NAME.$ENV_ID\n" >&2
         exit $status
     fi
