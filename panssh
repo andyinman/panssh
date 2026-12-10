@@ -305,6 +305,42 @@ rsync_exec() {
     rsync -e "$ssh_command" "$@"
 }
 
+# --- Split a string into words, honouring quotes and backslashes ---
+# Like the shell, but without any expansions.
+# Usage: split_args <string> <array_name>. Returns 1 on an unmatched quote.
+split_args() {
+    local str="$1" char word="" in_word=0 quote="" i
+    local -n words="$2"
+    words=()
+
+    for (( i = 0; i < ${#str}; i++ )); do
+        char="${str:i:1}"
+        if [[ -n "$quote" ]]; then
+            # Inside quotes.
+            if [[ "$char" == "$quote" ]]; then
+                quote=""
+            elif [[ "$quote" == '"' && "$char" == '\' && "${str:i+1:1}" == [\"\\\$\`] ]]; then
+                word+="${str:i+1:1}"; (( i++ ))
+            else
+                word+="$char"
+            fi
+        elif [[ "$char" == [\"\'] ]]; then
+            quote="$char"; in_word=1
+        elif [[ "$char" == '\' ]]; then
+            (( i++ )); word+="${str:i:1}"; in_word=1
+        elif [[ "$char" == [[:space:]] ]]; then
+            (( in_word )) && words+=("$word")
+            word=""; in_word=0
+        else
+            word+="$char"; in_word=1
+        fi
+    done
+
+    [[ -n "$quote" ]] && return 1
+    (( in_word )) && words+=("$word")
+    return 0
+}
+
 # --- Resolve path as either local or remote ---
 resolve_path() {
     local path="$1"
@@ -485,11 +521,10 @@ interactive() {
         if [[ "$cmd" =~ ^\.([[:alnum:]_]+)([[:space:]]+(.+))?$ ]]; then
             local action="${BASH_REMATCH[1]}"
 
-            # Get command arguments (if any).
-            if [[ -n "${BASH_REMATCH[3]}" ]]; then
-                read -ra args <<< "${BASH_REMATCH[3]}"
-            else
-                args=()
+            # Get command arguments (if any), honouring quotes and backslashes.
+            if ! split_args "${BASH_REMATCH[3]}" args; then
+                echo "❌ Unmatched quote." >&2
+                continue
             fi
 
             case "$action" in
