@@ -14,7 +14,7 @@ PANSSH_HOST=mysite.dev tests/panssh-test.exp
 - This connects to a **real Pantheon site** (default `ngd11.dev`) and creates and
   deletes files there, in `/tmp` and the remote home. There is no offline mode.
 - Needs `expect`, `rsync`, a registered SSH key and `~/.panssh.sites`.
-- Tab-completion must be working locally (Bash 4+): `send_cmd` expects each
+- Tab-completion must be working locally: `send_cmd` expects each
   command to be echoed twice, which only happens when readx is in use.
 - `check` failures are counted and reported at the end; `await` timeouts abort
   the run, and may just mean a slow site.
@@ -55,9 +55,9 @@ own option parsing, the remote `echo`, and the remote `bash`.
 
 ## Compatibility
 
-- Documented minimum is Bash 3.2 (stock macOS), or 4+ for tab-completion. Avoid
-  newer features outside `readx.source.sh`, e.g. `local -n`, `mapfile`,
-  associative arrays and negative array subscripts.
+- Bash 4.3+ is required, and checked at startup. The check itself must still parse
+  and run on Bash 3.2 (stock macOS), so that those users see the error message.
+- To test on a specific version: `docker run --rm -v "$PWD":/p:ro bash:4.3 bash /p/panssh`
 - Local commands must work on both Linux and macOS.
 - `panssh` must remain usable as a single downloaded file, without readx.
 

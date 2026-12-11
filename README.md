@@ -18,6 +18,8 @@ Further instructions will then be displayed.
 
 ### Recent changes
 
+* 1.3.3:
+  * **Bash 4.3 or later is now required.** MacOS includes only Bash 3.2, but you can install a current version with [Homebrew](https://formulae.brew.sh/formula/bash): `brew install bash`
 * 1.3.1:
   * Added `.copy`, `.copyr` and `.rsync` built-in commands to copy/sync directories to/from the remote site.
   * Various minor fixes and improvements.
@@ -98,8 +100,7 @@ To recursively copy all files and sub-directories from remote path `web/sites/de
 
 - A Pantheon user account with SSH access configured.
 - SSH client with a key pair registered in your Pantheon account.
-- Bash 3.2+ for basic operation.
-- Bash 4.0+ to support tab-completion of remote directory and file names.
+- Bash 4.3+. On MacOS, install it with [Homebrew](https://formulae.brew.sh/formula/bash): `brew install bash`
 - Common Linux/Unix utilities.
 - For local file viewing / editing:
   - Either `nano` or `vim` available via $PATH$, or a suitably configured `$EDITOR`.
@@ -146,11 +147,8 @@ Test tab-completion by entering `panssh ` then pressing the tab key (create a si
 
 ### Optional: tab-completion of remote directory and file names
 
-This feature requires Bash 4 or higher. 
-
 * **On MacOS:**
-  * You can install Bash 5 with [Homebrew](https://formulae.brew.sh/formula/bash).
-  * You will also need [bash-completion](https://formulae.brew.sh/formula/bash-completion) or [bash-completion@2](https://formulae.brew.sh/formula/bash-completion@2)
+  * You will need [bash-completion](https://formulae.brew.sh/formula/bash-completion) or [bash-completion@2](https://formulae.brew.sh/formula/bash-completion@2)
 
 Copy `readx.source.sh` to one of:
   * The same location as the main `panssh` script.
@@ -196,7 +194,6 @@ This file maps Pantheon site names to their site IDs, which are used to form SSH
 
 - No support for interactive input (`more`, `rm -i`, `drush` confirmation prompts, etc). Some such programs will act as if ENTER was pressed and use a default value. Others will simply not work.
 - Some behaviours will differ compared with a real interactive SSH session.
-- Tab-completion for remote directory and file names requires Bash 4+.
 - **Relies on discoverable but publicly undocumented features of Pantheon's SSH service, and their user and host naming conventions.**
 
 ---

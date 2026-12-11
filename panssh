@@ -16,6 +16,14 @@
 
 readonly PANSSH_VERSION="PanSSH 1.3.3"
 
+# Check the Bash version. Older versions must be able to parse this whole
+# section, so use only basic syntax here.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 3) )); then
+    echo "❌ $PANSSH_VERSION requires Bash 4.3 or later (this is $BASH_VERSION)." >&2
+    [[ "$OSTYPE" == darwin* ]] && echo "   To install it with Homebrew: brew install bash" >&2
+    exit 1
+fi
+
 # --- Configuration ---
 readonly SSH_PORT="2222"
 
@@ -310,7 +318,7 @@ rsync_exec() {
 # --- Split a string into words, honouring quotes and backslashes ---
 # Like the shell, but without any expansions.
 # Usage: split_args <string>. Returns 1 on an unmatched quote.
-# Sets the global array `args` (a nameref would need Bash 4.3+).
+# Sets the global array `args`.
 split_args() {
     local str="$1" char word="" in_word=0 quote="" i
     args=()
@@ -414,23 +422,18 @@ interactive() {
     echo -e "\n$PANSSH_VERSION: Connected to $SITE_NAME.$ENV_ID\n" >&2
     readonly INTERACTIVE_MODE=1
 
-    # Check for Bash version 4+.
-    if ! ( [[ $BASH_VERSION =~ ^([0-9]+)\. ]] && (( ${BASH_REMATCH[1]} >= 4 )) ) then
-        echo -e "ℹ️  Tab-completion in PanSSH requires Bash 4+\n" >&2
-    else
-        # Find our readx script.
-        readonly READX="readx.source.sh"
-        READX_PATH="$SCRIPT_DIR/$READX"
-        if [[ ! -f "$READX_PATH" ]]; then
-            READX_PATH="$SCRIPT_DIR/../lib/panssh/$READX"
-        fi
+    # Find our readx script.
+    readonly READX="readx.source.sh"
+    READX_PATH="$SCRIPT_DIR/$READX"
+    if [[ ! -f "$READX_PATH" ]]; then
+        READX_PATH="$SCRIPT_DIR/../lib/panssh/$READX"
+    fi
 
-        if [[ ! -f "$READX_PATH" ]]; then
-            echo -e "ℹ️  Failed to find $READX. Tab-completion will not be available.\n" >&2
-            unset READX_PATH
-        else
-            readonly READX_PATH
-        fi
+    if [[ ! -f "$READX_PATH" ]]; then
+        echo -e "ℹ️  Failed to find $READX. Tab-completion will not be available.\n" >&2
+        unset READX_PATH
+    else
+        readonly READX_PATH
     fi
 
     # Get local colour settings.
