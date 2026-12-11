@@ -4,16 +4,56 @@ Bash tool that emulates an interactive SSH login to a Pantheon site, using
 only Pantheon's limited SSH service. See `README.md` for usage, and `TODO.md`
 for known issues and future plans.
 
-A Python rewrite is in progress in `panssh.py` (see `TODO.md`). Unless stated
-otherwise, the notes below describe the current Bash version.
+There are two versions:
+- `panssh` with `readx.source.sh`: the released Bash version, which emulates a session.
+- `panssh.py`: its replacement, on branch `python-rewrite`, which opens a real remote
+  terminal. New work goes here. `TODO.md` has the findings, decisions and what's left.
 
-## Testing
+## Python version (`panssh.py`)
+
+A single file, standard library only, Python 3.9+.
+
+### Testing
+```
+PANSSH_HOST=mysite.dev tests/panssh-py-test.exp
+```
+- Run from the repo root. It takes several minutes, and uses a **real Pantheon site**
+  (default `ngd11.dev`), creating and deleting files in its `/tmp`.
+- It uses a temporary HOME and a fake editor. Results are listed at the end.
+- Most failures so far were mistakes in the tests: patterns which match the echoed
+  command, or keys sent before the prompt was ready. Look at the output before deciding.
+  If a run is stopped early, clean up its processes and files, local and remote.
+
+### How it works
+- Remote commands run as `echo <quoted script> | bash`, as Pantheon refuses commands
+  which don't start with `echo`. ssh's stdin is saved as fd 3 first, if needed.
+- `script` on the remote provides the terminal. PanSSH passes keys and output through,
+  and uses further channels of the same ssh connection for everything else: resizing,
+  redrawing, file transfers, completion and cleanup.
+- Each session has a remote directory (`~/.panssh-<random>`) with its init file, history,
+  PID and terminal name. It's removed at the end.
+- Ctrl-] opens the local prompt. It stays open until a command succeeds, or an empty line
+  or Ctrl-D is entered. `help` and errors keep it open.
+
+### Rules
+- **The remote is not trusted.** The site's PHP runs as the same user as our shell, so
+  anything there can imitate it. Local actions are started only from the local keyboard,
+  and the remote never chooses a local path or command. Keep remote output held back
+  during local commands, and keep ignoring the key within pasted text.
+- Never lose a user's edits: if they can't be uploaded, keep them in `~/.panssh/unsaved`.
+- Insert values into remote scripts with `quote()`, using `fill()` for templates.
+- Split typed commands with `split_words()`, not `shlex.split`, which differs from bash.
+
+## Bash version
+
+The rest of this file is about the Bash version, except where stated.
+
+### Testing
 
 ```
 PANSSH_HOST=mysite.dev tests/panssh-test.exp
 ```
 
-- For the Python version: `tests/panssh-py-test.exp` (same `PANSSH_HOST`).
 - Run from the repo root (paths such as `./panssh` are relative to it).
 - This connects to a **real Pantheon site** (default `ngd11.dev`) and creates and
   deletes files there, in `/tmp` and the remote home. There is no offline mode.
@@ -25,9 +65,10 @@ PANSSH_HOST=mysite.dev tests/panssh-test.exp
 - `tests/bin/ssh` makes ssh ignore `~/.ssh/config`, so that personal settings
   can't hide missing options. Keep it on the PATH for tests.
 - Syntax check without a site: `bash -n panssh && bash -n readx.source.sh`.
-- The user may have PanSSH sessions open. Tests must only kill processes they started.
+- Both versions: the user may have PanSSH sessions open. Only ever kill processes which
+  the tests started, never by a pattern which could match others.
 
-## How it works
+### How it works
 
 - Remote commands run as `echo <%q-quoted cmd> | bash`, via `ssh_exec` (or
   `_readx_exec` for tab-completion).
@@ -46,7 +87,7 @@ PANSSH_HOST=mysite.dev tests/panssh-test.exp
   (via fd 3); everything else goes to stderr.
 - File transfers use rsync, not scp, which fails under Lando.
 
-## Quoting
+### Quoting
 
 Most past bugs were quoting bugs. A value may pass through the local shell, ssh's
 own option parsing, the remote `echo`, and the remote `bash`.
@@ -59,7 +100,7 @@ own option parsing, the remote `echo`, and the remote `bash`.
   `UserKnownHostsFile`.
 - Test with spaces (including consecutive ones), quotes, `$`, backticks and `%`.
 
-## Compatibility
+### Compatibility
 
 - Bash 4.3+ is required, and checked at startup. The check itself must still parse
   and run on Bash 3.2 (stock macOS), so that those users see the error message.
@@ -67,7 +108,7 @@ own option parsing, the remote `echo`, and the remote `bash`.
 - Local commands must work on both Linux and macOS.
 - `panssh` must remain usable as a single downloaded file, without readx.
 
-## When changing things
+### When changing things
 
 - Version: update `PANSSH_VERSION` in `panssh` and the welcome message expected in
   `tests/panssh-test.exp`, plus "Recent changes" in `README.md` for a release.

@@ -14,6 +14,7 @@ SPDX-License-Identifier: MIT
 """
 
 import getpass
+import glob
 import hashlib
 import os
 import re
@@ -67,11 +68,30 @@ HISTFILE=@DIR@/seed
 history -c; history -r
 HISTFILE=@DIR@/history
 shopt -s histappend checkwinsize
-PROMPT_COMMAND='history -a'
+
+# .ls toggles automatic directory listing. It's only about the remote shell, so
+# unlike PanSSH's other commands, it belongs here.
+_panssh_auto_ls= _panssh_pwd=/code
+.ls() {
+    if [[ $_panssh_auto_ls ]]; then
+        _panssh_auto_ls=; echo "🚫 auto-ls disabled"
+    else
+        _panssh_auto_ls=1 _panssh_pwd=; echo "✅ auto-ls enabled"
+    fi
+}
+_panssh_prompt() {
+    history -a
+    if [[ $_panssh_auto_ls && $PWD != "$_panssh_pwd" ]]; then
+        ls -pC --group-directories-first
+    fi
+    _panssh_pwd=$PWD
+}
+PROMPT_COMMAND=_panssh_prompt
+
 
 # PanSSH's own commands are not available here, so explain if they are tried.
 _panssh_hint() { echo "Press @KEY@ first, then type the command without the dot." >&2; return 127; }
-for _name in edit ed view vw help; do eval ".$_name() { _panssh_hint; }"; done
+for _name in edit ed view vw copy cp copyr cr rsync rs help; do eval ".$_name() { _panssh_hint; }"; done
 unset _name
 
 cd /code
@@ -120,14 +140,35 @@ UPLOAD_CONFLICT = 9
 HELP = """
 PanSSH commands:
 
-  edit [+line] <file>   Edit a remote file in your local editor (or: ed)
-  view [+line] <file>   View a remote file in your local editor (or: vw)
-  send-key              Send {key} to the remote (or: press {key} again)
-  help                  Show this list
+  edit [+line] <file>            Edit a remote file in your local editor (ed)
+  view [+line] <file>            View a remote file in your local editor (vw)
+  copy <source>... <target>      Copy files to or from the remote (cp)
+  copyr <source>... <target>     Copy directories and their contents (cr)
+  rsync [options] <source>... <target>
+                                 Run rsync with your own options (rs)
+  send-key                       Send {key} to the remote (or press {key} again)
+  help                           Show this list
 
-Press Enter on an empty line to return to the remote shell.
+Local paths start with local: and all others are remote. For example:
+  copy settings.php local:~/backup/
+  copyr local:mytheme web/themes/
+
+Press Enter on an empty line, or Ctrl-D, to return to the remote shell. There, .ls turns
+automatic directory listing on or off.
 Set $PANSSH_KEY to use a different key, e.g. PANSSH_KEY='^G' for Ctrl-G.
 """
+
+LOCAL = "local:"
+COPY_OPTIONS = {"copy": ["-tzP"], "copyr": ["-rtzP"], "rsync": []}
+ALIASES = {"ed": "edit", "vw": "view", "cp": "copy", "cr": "copyr", "rs": "rsync"}
+# Common rsync options whose value can be the next word, so isn't a path to copy.
+RSYNC_VALUE_OPTIONS = {
+    "-f", "-B", "-M", "-T", "--filter", "--exclude", "--exclude-from", "--include",
+    "--include-from", "--files-from", "--chmod", "--max-size", "--min-size", "--bwlimit",
+    "--block-size", "--timeout", "--partial-dir", "--temp-dir", "--backup-dir", "--suffix",
+    "--compare-dest", "--copy-dest", "--link-dest", "--out-format", "--log-file", "--info",
+    "--max-delete", "--modify-window", "--remote-option",
+}
 
 
 def fill(template, **values):
@@ -192,6 +233,14 @@ class Connection:
             remote = f"echo -n; exec 3<&0; {remote}"
         return ["ssh", *self.options, self.target, remote]
 
+    def rsync_shell(self):
+        """Return the ssh command for rsync, which shares our open connection.
+
+        rsync takes it as one string and splits that itself, so use only options
+        which need no quoting.
+        """
+        return f"ssh -o Port=2222 -o ControlMaster=no -o ControlPath={self.socket_dir}/ssh"
+
     def run(self, script, input=None, **kwargs):
         """Run a bash script on the remote, with optional input (bytes) on fd 3."""
         if input is None:
@@ -205,7 +254,7 @@ class LocalPrompt:
     """Reads PanSSH commands, completing commands and remote file names."""
 
     PROMPT = "panssh> "
-    COMMANDS = ("edit", "help", "view")
+    COMMANDS = ("copy", "copyr", "edit", "help", "rsync", "view")
 
     def __init__(self, list_files, key):
         self.list_files = list_files
@@ -228,18 +277,26 @@ class LocalPrompt:
             readline.set_completion_display_matches_hook(self.show_matches)
 
     def read(self):
-        """Return the words of a command, or an empty list if cancelled."""
+        """Return the words of a command, or None for an empty line or Ctrl-D.
+
+        After Ctrl-C or an unmatched quote, the list is empty.
+        """
         if readline:
             readline.set_completer(self.complete)
         try:
             line = input(self.PROMPT)
-        except (EOFError, KeyboardInterrupt):
+        except KeyboardInterrupt:
             print()
             return []
+        except EOFError:
+            print()
+            return None
         finally:
             if readline:
                 readline.set_completer(None)
-        if readline and line.strip() and line != "send-key":
+        if not line.strip():
+            return None
+        if readline and line != "send-key":
             readline.add_history(line)
         # The added space ends the last word, leaving an empty one to remove.
         words, _, unmatched = split_words(line + " ")
@@ -261,8 +318,15 @@ class LocalPrompt:
         word = words[-1]
         if not line[:start].strip():
             return [line[:start] + name + " " for name in self.COMMANDS if name.startswith(word)]
-        return [line[:start] + escape(name) + ("" if name.endswith("/") else " ")
-                for name in self.list_files(word)]
+        if word.startswith(LOCAL):
+            names = [LOCAL + name for name in list_local_files(word[len(LOCAL):])]
+        else:
+            names = self.list_files(word)
+            command = words[0].lstrip(".")
+            if word and LOCAL.startswith(word) and ALIASES.get(command, command) in COPY_OPTIONS:
+                names.append(LOCAL)
+        return [line[:start] + escape(name) + ("" if name.endswith(("/", ":")) else " ")
+                for name in names]
 
     def show_matches(self, _substitution, matches, _longest):
         """List only the last part of each match, rather than the whole line."""
@@ -270,6 +334,8 @@ class LocalPrompt:
         for match in matches:
             # A complete match ends with a space, so its last word is empty.
             name = [word for word in split_words(match)[0] if word][-1]
+            if name != LOCAL and name.startswith(LOCAL):
+                name = name[len(LOCAL):]
             names.append(name.rstrip("/").rpartition("/")[2] + ("/" if name.endswith("/") else ""))
         width = max(map(len, names)) + 2
         columns = max(1, shutil.get_terminal_size().columns // width)
@@ -293,6 +359,7 @@ class Session:
         self.key = key
         self.key_name = f"Ctrl-{chr(key[0] | 0x40)}"
         self.bracketed_paste = False
+        self.interrupted = False
         self.local_prompt = LocalPrompt(self.list_files, key)
 
     def run(self):
@@ -327,7 +394,7 @@ class Session:
             message("🟡 /code directory is writable (SFTP mode)\n")
         else:
             message("🚫 /code directory is read-only (Git mode)\n")
-        message(f"ℹ️  Press {self.key_name} for PanSSH commands (edit, view, help)\n")
+        message(f"ℹ️  Press {self.key_name} for PanSSH commands (edit, view, copy, help)\n")
 
     def prompt(self):
         if os.environ.get("TERM", "dumb") == "dumb":
@@ -406,48 +473,121 @@ class Session:
             pass  # The terminal has gone.
 
     def local_command(self):
-        """Read and run one PanSSH command. Returns True to send the key itself."""
+        """Run PanSSH commands until one succeeds, or an empty line is entered.
+
+        Returns True if the key itself should be sent to the remote.
+        """
         self.normal_mode()
         # Ignore anything typed or pasted before the prompt appears.
         termios.tcflush(self.stdin, termios.TCIFLUSH)
         if self.bracketed_paste:
             write_all(1, b"\x1b[?2004l")
         print(flush=True)
-        send_key = False
         try:
-            words = self.local_prompt.read()
-            # Ctrl-C now applies to local programs, not to us. Not SIG_IGN,
-            # since they would inherit that.
-            previous = signal.signal(signal.SIGINT, lambda *_: None)
-            try:
-                send_key = words == ["send-key"]
-                if words and not send_key:
-                    self.run_command(*words)
-            except (OSError, subprocess.SubprocessError) as error:
-                message(f"❌ {error}")
-            finally:
-                signal.signal(signal.SIGINT, previous)
+            while True:
+                words = self.local_prompt.read()
+                if words is None or words == ["send-key"]:
+                    break
+                try:
+                    if words and self.run_command(*words):
+                        break
+                except KeyboardInterrupt:
+                    pass  # Just before the command started.
         finally:
             if self.bracketed_paste:
                 write_all(1, b"\x1b[?2004h")
         self.raw_mode()
         self.redraw()
-        return send_key
+        return words is not None and words == ["send-key"]
 
     def run_command(self, name, *args):
+        """Run one PanSSH command. Returns whether to leave the local prompt."""
         name = name.lstrip(".")  # As in earlier versions.
-        if name == "help":
-            message(HELP.format(key=self.key_name))
-        elif name in ("edit", "ed", "view", "vw"):
-            line = 0
-            if args and re.fullmatch(r"\+[0-9]{1,9}", args[0]):
-                line, args = int(args[0]), args[1:]
-            if len(args) != 1 or not args[0]:
-                message(f"Usage: {name} [+line] <file>")
+        name = ALIASES.get(name, name)
+        # Ctrl-C now applies to local programs, so we only take note of it. Not
+        # SIG_IGN, since they would inherit that.
+        self.interrupted = False
+        previous = signal.signal(signal.SIGINT, self.note_interrupt)
+        try:
+            if name == "help":
+                message(HELP.format(key=self.key_name))
+            elif name in ("edit", "view"):
+                return self.edit_command(name, *args)
+            elif name in COPY_OPTIONS:
+                return self.copy_command(name, *args)
+            elif name == "ls":
+                message("🟡 Type .ls in the remote shell instead.")
             else:
-                self.edit_file(args[0], line, name in ("edit", "ed"))
-        else:
-            message(f"❌ Unknown command: {name} (try: help)")
+                message(f"❌ Unknown command: {name} (try: help)")
+        except (OSError, subprocess.SubprocessError) as error:
+            message(f"❌ {error}")
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        return False
+
+    def note_interrupt(self, *_):
+        self.interrupted = True
+
+    def edit_command(self, name, *args):
+        line = 0
+        if args and re.fullmatch(r"\+[0-9]{1,9}", args[0]):
+            line, args = int(args[0]), args[1:]
+        if len(args) != 1 or not args[0]:
+            message(f"Usage: {name} [+line] <file>")
+            return False
+        return self.edit_file(args[0], line, name == "edit")
+
+    def copy_command(self, name, *args):
+        """Copy files with rsync. Returns success."""
+        options, paths = [], []
+        words = iter(args)
+        for word in words:
+            if word.startswith("-"):
+                options.append(word)
+                if word in RSYNC_VALUE_OPTIONS:
+                    options += [value for value in [next(words, None)] if value is not None]
+            else:
+                paths.append(word)
+        if len(paths) < 2 or "" in paths or (options and name != "rsync"):
+            message(f"Usage: {name}{' [options]' if name == 'rsync' else ''}"
+                    " <source>... <target>   (local paths start with local:)")
+            return False
+        *sources, target = paths
+        to_local = target.startswith(LOCAL)
+        if any(source.startswith(LOCAL) == to_local for source in sources):
+            message("🟡 Either the target or all of the sources must start with local:")
+            return False
+        if not shutil.which("rsync"):
+            message("❌ rsync is not installed on this computer.")
+            return False
+
+        # This also reconnects if necessary, so that rsync can share the connection.
+        result = self.connection.run(
+            fill(CD_SHELL, DIR=quote(self.remote_dir)) + "pwd", stdout=subprocess.PIPE)
+        directory = os.fsdecode(result.stdout).rstrip("\n")
+        if self.interrupted:
+            message("🟡 Copy interrupted.")
+            return False
+        if result.returncode != 0 or not directory.startswith("/"):
+            message("❌ Failed to get the remote directory.")
+            return False
+
+        resolved = []
+        for path in paths:
+            if path.startswith(LOCAL):
+                path = local_path(path[len(LOCAL):])
+                # Like the shell: a pattern which matches nothing is used as it is.
+                matches = [] if to_local or os.path.lexists(path) else sorted(glob.glob(path))
+                resolved += matches or [path]
+            else:
+                path = os.path.join(directory, self.remote_path(path))
+                resolved.append(f"{self.connection.target}:{path}")
+        status = subprocess.call(
+            ["rsync", "-e", self.connection.rsync_shell(), *COPY_OPTIONS[name], *options, *resolved])
+        if status != 0:
+            message("🟡 Copy interrupted." if self.interrupted
+                    else f"❌ rsync failed (status {status}).")
+        return status == 0
 
     def redraw(self):
         """Make the remote program redraw its prompt or screen.
@@ -476,11 +616,11 @@ class Session:
                 if name.startswith(full) and name.isprintable()]
 
     def edit_file(self, path, line, writable):
-        """Edit or view a remote file in the local editor."""
+        """Edit or view a remote file in the local editor. Returns success."""
         editor = find_editor()
         if not editor:
             message("❌ No editor found. Set $EDITOR or install nano or vim.")
-            return
+            return False
 
         # The local file name comes from what was typed, not from the remote.
         name = re.sub(r"[\x00-\x1f\x7f]", "_", os.path.basename(path))
@@ -499,10 +639,10 @@ class Session:
         }.get(state, "❌ Failed to check the file.")
         if problem:
             message(problem)
-            return
+            return False
         if state == "readonly" and writable:
             if not ask("🚫 File is not writable. View it instead?", default=True):
-                return
+                return False
             writable = False
 
         original = None  # For a new file.
@@ -510,9 +650,12 @@ class Session:
             result = self.connection.run(f"cat -- {quote(path)}", stdout=subprocess.PIPE)
             if result.returncode != 0:
                 message("❌ Failed to download file.")
-                return
+                return False
             original = result.stdout
 
+        if self.interrupted:
+            message("🟡 Interrupted.")
+            return False
         directory = Path(tempfile.mkdtemp(prefix="panssh-edit-"))
         local = directory / name
         saved = not writable
@@ -525,18 +668,19 @@ class Session:
                 status = subprocess.call([*editor, *([f"+{line}"] if line else []), str(local)])
             except OSError as error:
                 message(f"❌ Failed to run the editor: {error}")
-                return
+                return False
             if not writable:
-                return
+                return status == 0
             if status != 0:
                 message(f"🟡 The editor failed (status {status}), so the file was not uploaded.")
-                return
+                return False
             content = read_if_exists(local)
             if content is None or content == original:
                 message("🟡 File has not changed.")
                 saved = True
-                return
+                return True
             saved = self.upload(path, content, original)
+            return saved
         finally:
             # Also reached if our terminal is closed: never lose any changes.
             if not saved and read_if_exists(local) not in (None, original):
@@ -617,6 +761,23 @@ class Session:
             return b""
         unique = list(dict.fromkeys(reversed(lines)))[:HISTORY_LINES]
         return b"".join(line + b"\n" for line in reversed(unique))
+
+
+def local_path(path):
+    """Return an absolute local path, keeping any final / since rsync needs it."""
+    return os.path.join(os.getcwd(), os.path.expanduser(path))
+
+
+def list_local_files(prefix):
+    """Return local file names starting with prefix, for completion."""
+    parent, slash, start = prefix.rpartition("/")
+    names = []
+    with os.scandir(local_path(parent + slash)) as entries:
+        for entry in entries:
+            if (entry.name.startswith(start) and entry.name.isprintable()
+                    and (start or not entry.name.startswith("."))):
+                names.append(parent + slash + entry.name + ("/" if entry.is_dir() else ""))
+    return sorted(names)
 
 
 def write_all(fd, data):

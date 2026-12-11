@@ -44,10 +44,25 @@ remote functions sent requests to PanSSH, was dropped for this reason.
 
 ### Done
 Interactive sessions, window resizing, history, cleanup, non-interactive mode, local
-prompt with completion, `edit`, `view`, `help`.
+prompt with completion, `edit`, `view`, `copy`, `copyr`, `rsync`, `help`. Also `.ls`,
+which stays a command of the remote shell, as it does nothing locally.
 
 ### To do
-1. `copy`, `copyr`, `rsync` at the local prompt. Decide whether to keep `.ls`.
-2. Test with Python 3.9, macOS, Lando (may need `python3` installed), and test/live
-   environments. Check what happens after long idle times and laptop sleep.
-3. Replace the Bash version, remove readx, update docs, release 2.0.0.
+1. **Mac support.** Nothing has been run on macOS yet. Andy has a Mac, which is to be
+   set up so that we can ssh into it from the Linux development machine. Check:
+   - Local prompt: completion, listing of matches and pressing Ctrl-] twice, since
+     Python's `readline` there may really be libedit.
+   - Copying names with spaces: Apple's rsync, or versions before 3.2.4, may not quote
+     them for the remote.
+   - Which Python is available (3.9 is the intended minimum), and window resizing,
+     closing the terminal and `edit` with a real editor.
+   - The test suite itself, which uses `pgrep`, `pkill` and GNU-style options.
+2. **Bash completion of site.environment** when launching `panssh.py`. The existing
+   `bash-completion/panssh` is registered only for the command name `panssh`. Consider
+   zsh too, the default shell on macOS (perhaps by `bashcompinit`).
+3. Run real sessions with Python 3.9 (so far only checked that the script loads).
+4. Lando: may need `python3` installed by `lando/.lando.panssh.yml`.
+5. Test with test/live environments, long idle times and laptop sleep.
+6. Try `edit` with real editors (the tests use a fake one), and the local prompt while
+   vim is open on the remote.
+7. Replace the Bash version, remove readx, update README, release 2.0.0.

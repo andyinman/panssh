@@ -54,6 +54,14 @@ proc back {{description ""}} {
     expect -re {/[^\r\n]*\$ (\x1b\[K)?$} { if {$description ne ""} { check 1 $description } } \
         timeout { check 0 "$description (remote prompt not redrawn)" }
 }
+# After an error or help, we stay at the local prompt: check that, then leave it.
+proc leave {{description ""}} {
+    expect "panssh> " { if {$description ne ""} { check 1 $description } } \
+        timeout { check 0 "$description (left the local prompt)"; return }
+    sleep 0.1
+    send "\r"
+    back
+}
 # Run a command in a separate, non-interactive call.
 proc remote {cmd} {
     global host
@@ -124,17 +132,22 @@ set E "$T/edit"
 try "Local: set up" "mkdir -p $E; cd $E; r() { echo \"<\$(cat \"\$@\")>\"; }; echo o\"\"k4\r" {ok4}
 back
 send "echo par"; sleep 0.5
-local "Local: help" "help" {PanSSH commands:.*Press Enter}
+local "Local: help" "help" {PanSSH commands:.*PANSSH_KEY=[^\r]*\r}
+expect "panssh> " { check 1 "Local: prompt stays open after help" } timeout { check 0 "Local: prompt stays open after help" }
+sleep 0.1; send "\r"
 try "Local: partly typed remote command is redrawn" "" {\$ [^\r\n]*echo par}
 try "Local: partly typed remote command still works" "tial\"\"ly\r" {partially}
 back
 local "Local: empty line" "" {\$ }
 local "Local: unknown command" "rm x" {Unknown command: rm}
-back
-local "Local: unmatched quote" "edit 'x" {Unmatched quote}
-back
+expect "panssh> "; sleep 0.1
+try "Local: another command after an error" "edit 'x\r" {Unmatched quote}
+leave "Local: prompt stays open after errors"
 send "\x1d"; expect "panssh> "; sleep 0.1
-try "Local: Ctrl-C cancels, session continues" "\003" {\$ }
+send "junk"; sleep 0.2; send "\003"
+leave "Local: Ctrl-C clears the line, prompt stays open"
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "\x04"; back "Local: Ctrl-D returns to the remote prompt"
 try "Remote: hint for dot-commands" ".edit x\r" {Press Ctrl-\] first}
 back
 
@@ -146,6 +159,7 @@ send "\003"; back
 
 try "less: open" "seq 500 | less\r" {\n38\s}
 local "less: local help" "help" {Press Enter}
+expect "panssh> "; sleep 0.1; send "\r"
 try "less: screen redrawn afterwards" "" {\n38\s}
 send "q"; back
 
@@ -213,7 +227,7 @@ back
 send "\x1d"; expect "panssh> "; sleep 0.1
 send "view ev\t"; sleep 1
 try "Completion: name with control character not offered" "\r" {File not found}
-back
+leave
 
 try "Completion: several matches, set up" "touch 'al 1' 'al 2'; echo o\"\"k12\r" {ok12}
 back
@@ -230,13 +244,13 @@ back
 try "view: doesn't upload" "r keys\r" {<got hello>}
 back
 local "view: missing file" "view nosuch" {File not found}
-back
+leave
 local "edit: directory" "edit ." {Not a regular}
-back
+leave
 local "edit: extra arguments refused" "edit keys -c x" {Usage: }
-back
+leave
 local "edit: missing directory" "edit no/such" {Directory not found}
-back
+leave
 try "edit: file not writable, set up" "chmod 444 keys; echo o\"\"k8\r" {ok8}
 back
 local "edit: file not writable" ".edit keys" {View it instead}
@@ -248,7 +262,7 @@ try "edit: conflict set up" "echo old > conflict; echo o\"\"k9\r" {ok9}
 back
 local "edit: conflict detected" "edit conflict" {Overwrite it\? \[n\] }
 try "edit: conflict, my changes kept locally" "n\r" {were kept in: [^\r]*/unsaved/}
-back
+leave
 try "edit: conflict, theirs not overwritten" "r conflict\r" {<theirs>}
 check [string equal [exec cat {*}[glob "$home/.panssh/unsaved/*/conflict"]] "mine"] "edit: content of kept file"
 try "edit: conflict set up again" "echo old > conflict; echo o\"\"k10\r" {ok10}
@@ -261,7 +275,7 @@ editor "echo lost > \"\$f\"; ./panssh.py $host 'chmod 444 $E/readonly'"
 try "edit: failed upload set up" "echo old > readonly; echo o\"\"k11\r" {ok11}
 back
 local "edit: failed upload, changes kept" "edit readonly" {Failed to upload.*were kept in: .*/readonly\r}
-back
+leave
 
 editor {echo 'work in progress' > "$f"; echo READY; sleep 20}
 local "edit: editor open when terminal closes" "edit closing" {READY}
@@ -269,6 +283,83 @@ close
 catch {wait}
 sleep 2
 check [string equal [exec cat {*}[glob -nocomplain "$home/.panssh/unsaved/*/closing"] /dev/null] "work in progress"] "edit: terminal closed, changes kept"
+
+# ----- copy, copyr and rsync -----
+set LD "$home/local dir"
+file mkdir "$LD/tree/sub"
+write_file "$LD/up 1.txt" "one"; write_file "$LD/up 2.txt" "two"; write_file "$LD/tree/sub/it's" "deep"
+check [start] "Session for copying connects"
+set C "$T/copy  dir"
+try "copy: set up" "mkdir -p '$C/empty'; cd '$C'; r() { echo \"<\$(cat \"\$@\")>\"; }; echo remote > \"it's \\\$1.txt\"; echo a > a1.log; echo b > a2.log; echo o\"\"k20\r" {ok20}
+back
+
+local "copy: remote to local" "copy \"it's \\\$1.txt\" 'local:$LD/'" {100%}
+back "copy: returns to the remote prompt"
+check [string equal [exec cat "$LD/it's \$1.txt"] "remote"] "copy: remote to local, content"
+local "copy: local to remote" "copy 'local:~/local dir/up 1.txt' renamed\\ file" {100%}
+back
+try "copy: local to remote, content" "r renamed\\ file\r" {<one>}
+back
+local "copy: local pattern" "cp 'local:$LD/up*' empty/" {up 2}
+back
+try "copy: local pattern, files" "echo \"<\$(ls -m empty)>\"\r" {<up 1.txt, up 2.txt>}
+back
+local "copy: remote pattern" "copy *.log 'local:$LD/tree/'" {a2.log}
+back
+check [string equal [lsort [glob -tails -directory "$LD/tree" *.log]] "a1.log a2.log"] "copy: remote pattern, files"
+
+local "copyr: directory to remote" "copyr 'local:$LD/tree' ./" {sub/it's}
+back
+try "copyr: directory to remote, content" "r \"tree/sub/it's\"\r" {<deep>}
+back
+local "copyr: final / copies only the contents" "cr 'local:$LD/tree/' contents/" {sub/it's}
+back
+try "copyr: final /, content" "r \"contents/sub/it's\"\r" {<deep>}
+back
+local "copyr: directory from remote" "copyr tree 'local:$LD/back/'" {sub/it's}
+back
+check [string equal [exec cat "$LD/back/tree/sub/it's"] "deep"] "copyr: directory from remote, content"
+local "rsync: own options" "rsync -rv --exclude '*.log' tree 'local:$LD/ex/'" {sent .* bytes}
+back
+check [expr {[file exists "$LD/ex/tree/sub/it's"] && ![file exists "$LD/ex/tree/a1.log"]}] "rsync: option with separate value"
+
+local "copy: both remote" "copy a1.log b" {must start with local:}
+leave "copy: stays at local prompt after an error"
+local "copy: both local" "copy local:a local:b" {must start with local:}
+leave
+local "copy: one path" "copy a1.log" {Usage: copy}
+leave
+local "copy: missing file" "copy nosuch local:$T" {rsync failed}
+leave
+
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "copy a1\t"; sleep 1; send "loc\t"; sleep 1; send "~/local\\ d\t"; sleep 0.5; send "ba\t"; sleep 0.5
+try "copy: completion of remote and local names" "\r" {copy a1\.log local:~/local\\ dir/back/.*100%}
+back
+check [file exists "$LD/back/a1.log"] "copy: completed command worked"
+
+try "copy: large file set up" "head -c 20M /dev/zero > big; echo o\"\"k21\r" {ok21}
+back
+local "copy: large file starts" "rsync -P --bwlimit=500 big 'local:$LD/'" {[0-9]% +[0-9.]+[kKM]B/s}
+sleep 0.5
+try "copy: Ctrl-C stops the copy" "\003" {Copy interrupted}
+leave "copy: session continues after Ctrl-C"
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "rsync -P --bwlimit=500 big 'local:$LD/'\r"; sleep 0.04
+try "copy: Ctrl-C immediately" "\003" {Copy interrupted}
+leave
+try "copy: remote shell still works" "rm big; echo o\"\"k22\r" {ok22}
+back
+
+# ----- .ls -----
+try ".ls: enable" ".ls\r" {auto-ls enabled.*a1\.log}
+back
+try ".ls: lists after cd, exit status kept" "cd tree; false\r" {a1\.log +a2\.log}
+back
+try ".ls: exit status" "false\recho \"<\$?>\"\r" {<1>}
+back
+try ".ls: disable" ".ls; cd ..; echo o\"\"k23\r" {auto-ls disabled\s+ok23\s+\S*\x1b}
+send "exit\r"; expect eof; wait
 
 # ----- A different key -----
 set env(PANSSH_KEY) "^G"
