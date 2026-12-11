@@ -18,6 +18,17 @@ file mkdir $home
 file copy "$env(HOME)/.panssh.sites" "$home/.panssh.sites"
 set env(HOME) $home
 
+# Fake editor, given as a command with an option, and a path containing spaces.
+# It runs whatever the current test wrote to $home/action, with the file as $f.
+proc write_file {path content} { set h [open $path w]; puts $h $content; close $h }
+write_file "$home/fake editor" {#!/usr/bin/env bash
+f="${@: -1}"
+echo "args: ${*:1:$#-1}" > "$HOME/args"
+source "$HOME/action"}
+file attributes "$home/fake editor" -permissions 0755
+set env(EDITOR) "'$home/fake editor' --opt"
+proc editor {action} { global home; write_file "$home/action" $action }
+
 proc check {ok description} {
     global FAILURES results
     lappend results "[expr {$ok ? "✅" : "❌ FAILED:"}] $description"
@@ -31,6 +42,18 @@ proc try {description text pattern} {
         timeout { check 0 "$description (timeout)" } \
         eof { check 0 "$description (session ended)" }
 }
+# Press Ctrl-], give a command at the local prompt, then check for the pattern.
+proc local {description cmd pattern} {
+    send "\x1d"
+    expect "panssh> " {} timeout { check 0 "$description (no local prompt)"; return }
+    sleep 0.1
+    try $description "$cmd\r" $pattern
+}
+# Await the remote prompt, which is redrawn after a local command.
+proc back {{description ""}} {
+    expect -re {/[^\r\n]*\$ (\x1b\[K)?$} { if {$description ne ""} { check 1 $description } } \
+        timeout { check 0 "$description (remote prompt not redrawn)" }
+}
 # Run a command in a separate, non-interactive call.
 proc remote {cmd} {
     global host
@@ -43,6 +66,10 @@ proc start {} {
     uplevel #0 {spawn ./panssh.py $host}
     expect -re {Connected to .*\$ $} { return 1 } timeout { return 0 } eof { return 0 }
 }
+
+# The user may have other sessions open, so only look for new directories.
+proc local_dirs {} { return [lsort [glob -nocomplain -types d /tmp/panssh-????????]] }
+set dirs_before [local_dirs]
 
 # ----- Non-interactive -----
 check [string equal [remote {printf '<%s>' "a  b" "it's" '$x' '100%'}] "<a  b><it's><\$x><100%>"] "Non-interactive: quoting"
@@ -91,9 +118,170 @@ expect "closed." {} timeout {}
 expect eof
 check [expr {[lindex [wait] 3] == 7}] "Exit status of session"
 
+# ----- Local prompt -----
+check [start] "Session for local commands connects"
+set E "$T/edit"
+try "Local: set up" "mkdir -p $E; cd $E; r() { echo \"<\$(cat \"\$@\")>\"; }; echo o\"\"k4\r" {ok4}
+back
+send "echo par"; sleep 0.5
+local "Local: help" "help" {PanSSH commands:.*Press Enter}
+try "Local: partly typed remote command is redrawn" "" {\$ [^\r\n]*echo par}
+try "Local: partly typed remote command still works" "tial\"\"ly\r" {partially}
+back
+local "Local: empty line" "" {\$ }
+local "Local: unknown command" "rm x" {Unknown command: rm}
+back
+local "Local: unmatched quote" "edit 'x" {Unmatched quote}
+back
+send "\x1d"; expect "panssh> "; sleep 0.1
+try "Local: Ctrl-C cancels, session continues" "\003" {\$ }
+try "Remote: hint for dot-commands" ".edit x\r" {Press Ctrl-\] first}
+back
+
+send "cat -v\r"; sleep 1
+send "\x1d"; expect "panssh> "; sleep 0.1; send "\x1d"
+sleep 1
+try "Local: key pressed twice is sent to the remote" "\r" {\^\]}
+send "\003"; back
+
+try "less: open" "seq 500 | less\r" {\n38\s}
+local "less: local help" "help" {Press Enter}
+try "less: screen redrawn afterwards" "" {\n38\s}
+send "q"; back
+
+# The remote must not be able to start a local command, and nor must a paste.
+editor {echo bad > "$HOME/forged"}
+try "Security: remote output containing the key" "printf '\\035edit x\\r\\n'; echo o\"\"k5\r" {ok5}
+send "\x1dedit forged\r"
+expect -timeout 3 "panssh> " { check 0 "Security: pasted key is ignored" } timeout { check 1 "Security: pasted key is ignored" }
+send "\x15\r"; sleep 1
+try "Security: session continues after paste" "echo o\"\"k13\r" {ok13}
+back
+check [expr {![file exists "$home/forged"]}] "Security: editor not opened"
+
+# ----- edit and view -----
+editor {echo created > "$f"}
+local "edit: create a file, awkward name" "edit \"a  b's \\\$x.txt\"" {\r\n}
+back
+try "edit: new file's content" "r \"a  b's \\\$x.txt\"\r" {<created>}
+
+editor {printf 'more' >> "$f"}
+try "edit: file set up" "printf 'x\\0\\377' > real.bin; chmod 640 real.bin; ln -s real.bin link; echo o\"\"k6\r" {ok6}
+back
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "ed\t"; sleep 0.3; send "+42 li\t"; sleep 1
+send "\r"; back "edit: command and file name completed"
+try "edit: exact content, permissions and symlink kept" "echo \"<\$(od -An -c real.bin | tr -d ' ') \$(stat -c %a real.bin) \$(readlink link)>\"\r" {<x\\0377more 640 real.bin>}
+check [string equal [exec cat "$home/args"] "args: --opt +42"] "edit: editor options and line number"
+back
+
+editor {true}
+local "edit: unchanged file" "edit real.bin" {has not changed}
+back
+local "edit: new file not saved" "edit never" {has not changed}
+back
+try "edit: new file not created" "ls never; echo \"<\$?>\"\r" {<2>}
+back
+
+editor {printf 'Type: '; read -r x; echo "got $x" > "$f"}
+local "edit: editor starts" "edit keys" {Type: }
+send "hello\r"; back "edit: returns to the remote prompt"
+try "edit: keyboard went to the editor" "r keys\r" {<got hello>}
+
+editor {trap 'echo interrupted > "$f"; exit 0' INT; echo READY; sleep 20}
+back
+local "edit: editor ready for Ctrl-C" "edit int" {READY}
+sleep 0.5; send "\003"; back "edit: session continues after Ctrl-C"
+try "edit: Ctrl-C went to the editor" "r int\r" {<interrupted>}
+
+editor {sleep 4; echo EDITOR-DONE}
+try "edit: background output set up" "(sleep 2; echo LA\"\"TE) &\r" {\[1\]}
+back
+local "edit: remote output held back while editing" "edit keys" {EDITOR-DONE.*LATE}
+send "\r"; back
+
+try "Completion: set up" "touch 'my file' \"it's\" \$'ev\\eil'; mkdir -p 'sub dir'; touch 'sub dir/inner'; touch ~/tilde-test; echo o\"\"k7\r" {ok7}
+editor {echo "name:<${f##*/}>"}
+foreach {typed name} [list "my" "my file" "it\\'" "it's" "\"my f" "my file" "sub\tin" "inner" "~/tilde-t" "tilde-test"] {
+    back
+    send "\x1d"; expect "panssh> "; sleep 0.1
+    send "view "
+    foreach part [split $typed "\t"] { send "$part\t"; sleep 1 }
+    try "Completion: $name ([string map {\t <Tab>} $typed])" "\r" "name:<$name>"
+}
+back
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "view ev\t"; sleep 1
+try "Completion: name with control character not offered" "\r" {File not found}
+back
+
+try "Completion: several matches, set up" "touch 'al 1' 'al 2'; echo o\"\"k12\r" {ok12}
+back
+send "\x1d"; expect "panssh> "; sleep 0.1
+send "view al"; send "\t"; sleep 1; send "\t"; sleep 1
+try "Completion: several matches are listed" "\t" {\nal 1  al 2\r\npanssh> view al}
+send "2\t"; sleep 1
+try "Completion: one of several matches" "\r" "name:<al 2>"
+back
+
+editor {chmod u+w "$f"; echo changed > "$f"; cat "$f"}
+local "view: opens file" "view keys" {changed}
+back
+try "view: doesn't upload" "r keys\r" {<got hello>}
+back
+local "view: missing file" "view nosuch" {File not found}
+back
+local "edit: directory" "edit ." {Not a regular}
+back
+local "edit: extra arguments refused" "edit keys -c x" {Usage: }
+back
+local "edit: missing directory" "edit no/such" {Directory not found}
+back
+try "edit: file not writable, set up" "chmod 444 keys; echo o\"\"k8\r" {ok8}
+back
+local "edit: file not writable" ".edit keys" {View it instead}
+try "edit: view it instead" "\r" {changed}
+back
+
+editor "echo mine > \"\$f\"; ./panssh.py $host 'echo theirs > $E/conflict'"
+try "edit: conflict set up" "echo old > conflict; echo o\"\"k9\r" {ok9}
+back
+local "edit: conflict detected" "edit conflict" {Overwrite it\? \[n\] }
+try "edit: conflict, my changes kept locally" "n\r" {were kept in: [^\r]*/unsaved/}
+back
+try "edit: conflict, theirs not overwritten" "r conflict\r" {<theirs>}
+check [string equal [exec cat {*}[glob "$home/.panssh/unsaved/*/conflict"]] "mine"] "edit: content of kept file"
+try "edit: conflict set up again" "echo old > conflict; echo o\"\"k10\r" {ok10}
+back
+local "edit: conflict again" "edit conflict" {Overwrite it\? \[n\] }
+send "y\r"; back
+try "edit: overwritten" "r conflict\r" {<mine>}
+
+editor "echo lost > \"\$f\"; ./panssh.py $host 'chmod 444 $E/readonly'"
+try "edit: failed upload set up" "echo old > readonly; echo o\"\"k11\r" {ok11}
+back
+local "edit: failed upload, changes kept" "edit readonly" {Failed to upload.*were kept in: .*/readonly\r}
+back
+
+editor {echo 'work in progress' > "$f"; echo READY; sleep 20}
+local "edit: editor open when terminal closes" "edit closing" {READY}
+close
+catch {wait}
+sleep 2
+check [string equal [exec cat {*}[glob -nocomplain "$home/.panssh/unsaved/*/closing"] /dev/null] "work in progress"] "edit: terminal closed, changes kept"
+
+# ----- A different key -----
+set env(PANSSH_KEY) "^G"
+check [start] "PANSSH_KEY: connects"
+send "\x07"
+expect "panssh> " { check 1 "PANSSH_KEY: opens local prompt" } timeout { check 0 "PANSSH_KEY: opens local prompt" }
+sleep 0.1; send "\r"; back
+send "echo last-command\rexit\r"; expect eof; wait
+unset env(PANSSH_KEY)
+
 # ----- History, kept locally -----
 check [start] "Second session connects"
-try "History from previous session" "\033\[A" {exit 7}
+try "History from previous session" "\033\[A" {exit}
 send "\025"
 try "Search older history" "echo \"<\$(history | grep -c '\[v\]im -u')>\"\r" {<1>}
 send "exit\r"; expect eof; wait
@@ -124,9 +312,10 @@ wait
 check [string match "0*" [remote "pgrep -fxc 'sleep 4322'"]] "Connection lost: command was stopped"
 
 # ----- Nothing left behind -----
-remote "rm -rf $T"
+remote "rm -rf $T ~/tilde-test"
 check [string equal [remote "ls -A ~ | grep -c '^.panssh-\[0-9a-f\]\\{16\\}\$'; true"] 0] "No remote session files left"
-check [expr {[llength [glob -nocomplain -types d /tmp/panssh-????????]] == 0}] "No local socket directories left"
+check [string equal [local_dirs] $dirs_before] "No local socket directories left"
+check [expr {[llength [glob -nocomplain /tmp/panssh-edit-*]] == 0}] "No local temporary files left"
 file delete -force $home
 
 puts "\n\n===== RESULTS ====="

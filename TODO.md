@@ -35,12 +35,19 @@ one, which also removes both known issues above.
 - Separate connections reached the same container. 9 minutes idle was fine.
 - The remote has no `LANG`, `SHELL` is `/sbin/nologin`, and there is no `nano`.
 
+### Design decision: local actions are only started locally
+The site's PHP runs as the same user as our remote shell, so a compromised site can
+imitate anything that the shell could send us. So PanSSH's own commands are typed at
+a local prompt (Ctrl-], or `$PANSSH_KEY`), not in the remote shell. PanSSH only asks
+the remote for information, such as its current directory. An earlier version, where
+remote functions sent requests to PanSSH, was dropped for this reason.
+
 ### Done
-Interactive sessions, window resizing, history, cleanup, non-interactive mode.
+Interactive sessions, window resizing, history, cleanup, non-interactive mode, local
+prompt with completion, `edit`, `view`, `help`.
 
 ### To do
-1. `.edit` and `.view`.
-2. `.copy`, `.copyr`, `.rsync`, `.ls`, `.help`.
-3. Test with Python 3.9, macOS, Lando (may need `python3` installed), and test/live
+1. `copy`, `copyr`, `rsync` at the local prompt. Decide whether to keep `.ls`.
+2. Test with Python 3.9, macOS, Lando (may need `python3` installed), and test/live
    environments. Check what happens after long idle times and laptop sleep.
-4. Replace the Bash version, remove readx, update docs, release 2.0.0.
+3. Replace the Bash version, remove readx, update docs, release 2.0.0.
