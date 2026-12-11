@@ -309,11 +309,11 @@ rsync_exec() {
 
 # --- Split a string into words, honouring quotes and backslashes ---
 # Like the shell, but without any expansions.
-# Usage: split_args <string> <array_name>. Returns 1 on an unmatched quote.
+# Usage: split_args <string>. Returns 1 on an unmatched quote.
+# Sets the global array `args` (a nameref would need Bash 4.3+).
 split_args() {
     local str="$1" char word="" in_word=0 quote="" i
-    local -n words="$2"
-    words=()
+    args=()
 
     for (( i = 0; i < ${#str}; i++ )); do
         char="${str:i:1}"
@@ -331,7 +331,7 @@ split_args() {
         elif [[ "$char" == '\' ]]; then
             (( i++ )); word+="${str:i:1}"; in_word=1
         elif [[ "$char" == [[:space:]] ]]; then
-            (( in_word )) && words+=("$word")
+            (( in_word )) && args+=("$word")
             word=""; in_word=0
         else
             word+="$char"; in_word=1
@@ -339,7 +339,7 @@ split_args() {
     done
 
     [[ -n "$quote" ]] && return 1
-    (( in_word )) && words+=("$word")
+    (( in_word )) && args+=("$word")
     return 0
 }
 
@@ -359,13 +359,13 @@ resolve_path() {
 }
 
 # --- Handle the .rsync command ---
+# Usage: handle_rsync [rsync options...] <source>... <target>
 handle_rsync() {
-    local -n cmd_args=$1
     local rsync_opts=()
     local paths=()
 
     # Split rsync options (leading '-') from paths
-    for arg in "${cmd_args[@]}"; do
+    for arg in "$@"; do
         if [[ "$arg" == -* && "${#paths[@]}" -eq 0 ]]; then
             rsync_opts+=("$arg")
         else
@@ -378,30 +378,22 @@ handle_rsync() {
         paths[$i]=$(resolve_path "${paths[$i]}")
     done
 
-    # Last argument is target
-    local target="${paths[-1]}"
-    unset 'paths[-1]'
-
-    # Run rsync
-    rsync_exec "${rsync_opts[@]}" "${paths[@]}" "$target"
+    # Run rsync (the last path is the target)
+    rsync_exec "${rsync_opts[@]}" "${paths[@]}"
     return $?
 }
 
 # --- Handle the .copy command ---
 handle_copy() {
-    local -n cmd_args=$1
     # Use rsync options: compress, progress.
-    local args_with_opts=(-tzP "${cmd_args[@]}")
-    handle_rsync args_with_opts
+    handle_rsync -tzP "$@"
     return $?
 }
 
 # --- Handle the .copyr (copy relative) command ---
 handle_copyr() {
-    local -n cmd_args=$1
     # Use rsync options: recurse, compress, progress.
-    local args_with_opts=(-rtzP "${cmd_args[@]}")
-    handle_rsync args_with_opts
+    handle_rsync -rtzP "$@"
     return $?
 }
 
@@ -526,7 +518,7 @@ interactive() {
             local action="${BASH_REMATCH[1]}"
 
             # Get command arguments (if any), honouring quotes and backslashes.
-            if ! split_args "${BASH_REMATCH[3]}" args; then
+            if ! split_args "${BASH_REMATCH[3]}"; then
                 echo "❌ Unmatched quote." >&2
                 continue
             fi
@@ -547,15 +539,15 @@ interactive() {
                     continue
                     ;;
                 copy|cp)
-                    handle_copy args
+                    handle_copy "${args[@]}"
                     continue
                     ;;
                 copyr|cr)
-                    handle_copyr args
+                    handle_copyr "${args[@]}"
                     continue
                     ;;
                 rsync|rs)
-                    handle_rsync args
+                    handle_rsync "${args[@]}"
                     continue
                     ;;
             esac
