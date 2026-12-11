@@ -4,12 +4,16 @@ Bash tool that emulates an interactive SSH login to a Pantheon site, using
 only Pantheon's limited SSH service. See `README.md` for usage, and `TODO.md`
 for known issues and future plans.
 
+A Python rewrite is in progress in `panssh.py` (see `TODO.md`). Unless stated
+otherwise, the notes below describe the current Bash version.
+
 ## Testing
 
 ```
 PANSSH_HOST=mysite.dev tests/panssh-test.exp
 ```
 
+- For the Python version: `tests/panssh-py-test.exp` (same `PANSSH_HOST`).
 - Run from the repo root (paths such as `./panssh` are relative to it).
 - This connects to a **real Pantheon site** (default `ngd11.dev`) and creates and
   deletes files there, in `/tmp` and the remote home. There is no offline mode.
@@ -21,13 +25,15 @@ PANSSH_HOST=mysite.dev tests/panssh-test.exp
 - `tests/bin/ssh` makes ssh ignore `~/.ssh/config`, so that personal settings
   can't hide missing options. Keep it on the PATH for tests.
 - Syntax check without a site: `bash -n panssh && bash -n readx.source.sh`.
+- The user may have PanSSH sessions open. Tests must only kill processes they started.
 
 ## How it works
 
 - Remote commands run as `echo <%q-quoted cmd> | bash`, via `ssh_exec` (or
   `_readx_exec` for tab-completion).
-  This is the only form that works on Pantheon; don't "simplify" it. It also means
-  remote commands have no usable stdin, hence no interactive prompts.
+  Pantheon refuses commands which don't start with `echo`; don't "simplify" it.
+  Here the pipe replaces stdin, hence no interactive prompts. `panssh.py` avoids
+  that by saving ssh's stdin as fd 3 first.
 - Each command is a new remote shell. `ssh_exec_track` restores the directory
   and `$?`, then reads the new directory back from a temporary remote file. Other
   shell state (variables, functions) does not persist between commands.

@@ -1,0 +1,135 @@
+#!/usr/bin/expect -f
+# Tests for the Python prototype (panssh.py). Run from the repo root.
+# Connects to a real site: PANSSH_HOST, default ngd11.dev.
+
+set host [expr {[info exists env(PANSSH_HOST)] ? $env(PANSSH_HOST) : "ngd11.dev"}]
+set script_dir [file dirname [file normalize [info script]]]
+set env(PATH) "$script_dir/bin:$env(PATH)"
+set env(TERM) xterm-256color
+set timeout 15
+set stty_init "rows 40 cols 111"
+set FAILURES 0
+set results {}
+
+# Use a temporary HOME, so that the real command history isn't touched.
+set home "/tmp/panssh py test 100%"
+file delete -force $home
+file mkdir $home
+file copy "$env(HOME)/.panssh.sites" "$home/.panssh.sites"
+set env(HOME) $home
+
+proc check {ok description} {
+    global FAILURES results
+    lappend results "[expr {$ok ? "✅" : "❌ FAILED:"}] $description"
+    if {!$ok} { incr FAILURES }
+}
+# Send text, then check that the pattern (regexp) appears.
+# Patterns must not match the echoed input: split words with "" in commands.
+proc try {description text pattern} {
+    send -- $text
+    expect -re $pattern { check 1 $description } \
+        timeout { check 0 "$description (timeout)" } \
+        eof { check 0 "$description (session ended)" }
+}
+# Run a command in a separate, non-interactive call.
+proc remote {cmd} {
+    global host
+    # Not stderr: ssh reports there when it adds a host key.
+    catch {exec ./panssh.py $host $cmd 2>/dev/null} output
+    return $output
+}
+proc start {} {
+    global host spawn_id spawn_out
+    uplevel #0 {spawn ./panssh.py $host}
+    expect -re {Connected to .*\$ $} { return 1 } timeout { return 0 } eof { return 0 }
+}
+
+# ----- Non-interactive -----
+check [string equal [remote {printf '<%s>' "a  b" "it's" '$x' '100%'}] "<a  b><it's><\$x><100%>"] "Non-interactive: quoting"
+check [string match "/tmp/*/.cache" [remote "printenv XDG_CACHE_HOME"]] "Non-interactive: environment exported"
+catch {exec ./panssh.py $host "exit 3"} - opts
+check [expr {[lindex [dict get $opts -errorcode] 2] == 3}] "Non-interactive: exit status"
+check [string equal [exec ./panssh.py $host << "echo one\necho two\n"] "one\ntwo"] "Non-interactive: script on stdin"
+catch {exec ./panssh.py [lindex [split $host .] 0].nosuchenv true 2>@1} - opts
+check [expr {[dict get $opts -code] != 0}] "Failed connection: non-zero status"
+
+# ----- Interactive -----
+check [start] "Connects and shows prompt"
+set T "/tmp/panssh-py-test"
+try "Starts in /code" "echo \"<\$PWD>\"\r" {</code>}
+try "Window size" "echo \"<\$(stty size)>\"\r" {<40 111>}
+try "Variables and functions persist (1)" "X=kept; f() { echo \"<\$X \$PWD>\"; }; mkdir -p '$T/dir  one'; cd '$T/dir  one'; echo o\"\"k1\r" {ok1}
+try "Variables and functions persist (2)" "f\r" "<kept $T/dir  one>"
+try "Previous exit status" "(exit 5)\recho \"<\$?>\"\r" {<5>}
+try "Interactive input (1)" "read -p 'Su''re? ' a; echo \"<\$a>\"\r" {Sure\? }
+try "Interactive input (2)" "yes\r" {<yes>}
+try "UTF-8 input editing" "echo '<héx\u007f\u007fey>'\r" {\n[^\n]*<hey>}
+
+try "Ctrl-C (start command)" "echo st\"\"arted; sleep 300\r" {started}
+sleep 0.5
+try "Ctrl-C stops a command, session continues" "\003echo \"<\$?>\"\r" {<130>}
+
+try "less (open)" "seq 500 | less\r" {\n38\s}
+try "less (quit)" "qecho o\"\"k2\r" {ok2}
+send "vim -u NONE v.txt\r"; sleep 2
+send "ihello from vim\033"; sleep 0.5; send ":wq\r"; sleep 1
+try "vim: create and save a file" "echo \"<\$(cat v.txt)>\"\r" {<hello from vim>}
+
+try "Completion: set up" "touch 'my file' \"it's\"; echo o\"\"k3\r" {ok3}
+send "test -f my\t"; sleep 1
+try "Completion: name with space" "&& echo t\"\"rue1 || echo f\"\"alse1\r" {true1}
+send "test -f it\\'\t"; sleep 1
+try "Completion: name with single quote" "&& echo t\"\"rue2 || echo f\"\"alse2\r" {true2}
+
+stty rows 50 columns 90 < $spawn_out(slave,name)
+exec kill -WINCH [exp_pid]
+sleep 2
+try "Window resize" "echo \"<\$(stty size) \$COLUMNS>\"\r" {<50 90 90>}
+
+send "exit 7\r"
+expect "closed." {} timeout {}
+expect eof
+check [expr {[lindex [wait] 3] == 7}] "Exit status of session"
+
+# ----- History, kept locally -----
+check [start] "Second session connects"
+try "History from previous session" "\033\[A" {exit 7}
+send "\025"
+try "Search older history" "echo \"<\$(history | grep -c '\[v\]im -u')>\"\r" {<1>}
+send "exit\r"; expect eof; wait
+
+# ----- Terminal closed while a command is running -----
+check [start] "Third session connects"
+try "Terminal closed (start command)" "echo st\"\"arted; sleep 4321\r" {started}
+sleep 1
+check [string equal [remote "pgrep -fxc 'sleep 4321'"] 1] "Terminal closed: command was running"
+close
+catch {wait}
+sleep 1
+check [string match "0*" [remote "pgrep -fxc 'sleep 4321'"]] "Terminal closed: command was stopped"
+
+# ----- SSH connection lost while a command is running -----
+check [start] "Fourth session connects"
+try "Connection lost (start command)" "echo st\"\"arted; sleep 4322\r" {started}
+# Kill only this session's shared connection: other PanSSH sessions may be open.
+set args [exec pgrep -a -P [exp_pid]]
+if {![regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+/ssh) } $args - socket]} {
+    puts "\n❌ Could not find this session's connection: $args"
+    exit 1
+}
+exec pkill -9 -f "^ssh: $socket \\\[mux\\\]"
+expect "closed." { check 1 "Connection lost: session ends" } timeout { check 0 "Connection lost: session ends" }
+expect eof
+wait
+check [string match "0*" [remote "pgrep -fxc 'sleep 4322'"]] "Connection lost: command was stopped"
+
+# ----- Nothing left behind -----
+remote "rm -rf $T"
+check [string equal [remote "ls -A ~ | grep -c '^.panssh-\[0-9a-f\]\\{16\\}\$'; true"] 0] "No remote session files left"
+check [expr {[llength [glob -nocomplain -types d /tmp/panssh-????????]] == 0}] "No local socket directories left"
+file delete -force $home
+
+puts "\n\n===== RESULTS ====="
+foreach line $results { puts $line }
+puts "\n$FAILURES failed."
+exit [expr {$FAILURES > 0}]
