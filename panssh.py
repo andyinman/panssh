@@ -137,9 +137,7 @@ cat "$new" > "$file"
 """
 UPLOAD_CONFLICT = 9
 
-HELP = """
-PanSSH commands:
-
+COMMANDS = """
   edit [+line] <file>            Edit a remote file in your local editor (ed)
   view [+line] <file>            View a remote file in your local editor (vw)
   copy <source>... <target>      Copy files to or from the remote (cp)
@@ -152,11 +150,14 @@ PanSSH commands:
 Local paths start with local: and all others are remote. For example:
   copy settings.php local:~/backup/
   copyr local:mytheme web/themes/
-
-Press Enter on an empty line, or Ctrl-D, to return to the remote shell. There, .ls turns
-automatic directory listing on or off.
+"""
+KEY_NOTES = """In the remote shell, .ls turns automatic directory listing on or off.
 Set $PANSSH_KEY to use a different key, e.g. PANSSH_KEY='^G' for Ctrl-G.
 """
+HELP = ("\nPanSSH commands:\n" + COMMANDS
+        + "\nPress Enter on an empty line, or Ctrl-D, to return to the remote shell.\n"
+        + KEY_NOTES)
+
 
 LOCAL = "local:"
 COPY_OPTIONS = {"copy": ["-tzP"], "copyr": ["-rtzP"], "rsync": []}
@@ -868,12 +869,31 @@ def find_site_id(site):
     except FileNotFoundError:
         raise SystemExit(
             f"\n{VERSION}\n\n🟡 Sites file not found at: {SITES_FILE}\n\nTo create it, run:\n"
-            f"  terminus site:list --format=csv --fields=name,id > {SITES_FILE}\n")
+            + sites_command())
     for line in text.splitlines():
         name, _, site_id = line.partition(",")
         if name == site and site_id:
             return site_id.split(",")[0].strip()
     raise SystemExit(f"❌ Site '{site}' not found in {SITES_FILE}")
+
+
+def sites_command():
+    """Return the command which creates or updates the sites file, as text."""
+    lando = "  lando ssh\n" if os.environ.get("LANDO") == "ON" else ""
+    return f"{lando}  terminus site:list --format=csv --fields=name,id > {SITES_FILE}\n"
+
+
+def usage():
+    name = sys.argv[0] if sys.argv[0].startswith("./") else "panssh"
+    try:
+        key = f"Ctrl-{chr(local_key()[0] | 0x40)}"
+    except SystemExit:
+        key = "Ctrl-]"
+    return (f"\n{VERSION}\n\nUsage examples:\n\n  {name} site.env\n  {name} site.env \"commands\"\n"
+            f"  {name} site.env < script.sh\n  echo \"commands\" | {name} site.env\n"
+            f"\nIn an interactive session, press {key} for PanSSH commands:\n"
+            + COMMANDS.format(key=key) + "\n" + KEY_NOTES
+            + "\nTo create or update your available sites configuration, run:\n" + sites_command())
 
 
 def exit_on_signal(number, _frame):
@@ -886,9 +906,7 @@ def exit_on_signal(number, _frame):
 def main():
     match = re.fullmatch(r"([a-zA-Z0-9-]+)\.([a-zA-Z0-9-]+)", sys.argv[1] if sys.argv[1:] else "")
     if not match:
-        raise SystemExit(
-            f"\n{VERSION}\n\nUsage examples:\n\n  panssh site.env\n  panssh site.env \"commands\"\n"
-            "  panssh site.env < script.sh\n  echo \"commands\" | panssh site.env\n")
+        raise SystemExit(usage())
     site, env = match.groups()
     connection = Connection(find_site_id(site), env)
     STORAGE_DIR.mkdir(mode=0o700, exist_ok=True)
