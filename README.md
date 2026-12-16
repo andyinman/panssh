@@ -1,9 +1,9 @@
 # 🖥️ PanSSH
-## An emulated SSH login for [Pantheon](https://pantheon.io/) sites
+## An interactive SSH login for [Pantheon](https://pantheon.io/) sites
 
-PanSSH emulates an interactive SSH connection to a Pantheon site's application environment using only their available (limited) SSH service. It provides command history, local editing of remote files and an emulated current working directory.
+Pantheon's SSH service runs single commands only: it doesn't offer an interactive login. PanSSH gives you one anyway, as a real terminal session on the site's application container, using only that limited service.
 
-You can do almost everything that you could if a standard SSH login were available, and it looks and feels so familiar that you may not notice the difference.
+Everything works as in a normal SSH login, including programs such as `vim`, `less`, `top` and interactive prompts from `drush` or `rm -i`. PanSSH adds local editing of remote files, file copying with rsync, and command history kept between sessions.
 
 ### Quick start
 
@@ -18,17 +18,18 @@ Further instructions will then be displayed.
 
 ### Recent changes
 
+* 2.0.0 (in development):
+  * **Rewritten in Python**, as a real remote terminal session rather than an emulated one. All interactive programs now work.
+  * PanSSH's own commands are typed at a local prompt, opened with **Ctrl-]**, instead of as dot-commands in the remote shell. This means the site can never start a local action.
+  * `panssh site.env -d <command>` runs one of PanSSH's commands from a script, e.g. to copy files.
+  * Requires Python 3.9 or later, instead of Bash 4.3. No separate tab-completion script (`readx.source.sh`) is needed.
 * 1.3.3:
-  * **Bash 4.3 or later is now required.** MacOS includes only Bash 3.2, but you can install a current version with [Homebrew](https://formulae.brew.sh/formula/bash): `brew install bash`
+  * Bash 4.3 or later is now required.
 * 1.3.1:
   * Added `.copy`, `.copyr` and `.rsync` built-in commands to copy/sync directories to/from the remote site.
-  * Various minor fixes and improvements.
 * 1.2.1:
   * Added [.lando.panssh.yml](https://github.com/andyinman/panssh/raw/refs/tags/latest/lando/.lando.panssh.yml), which provides [easy setup](https://github.com/andyinman/panssh/raw/refs/tags/latest/lando/README.md) of PanSSH in a [Lando](https://lando.dev/) project.
-  * Improved handling of syntax errors in bash commands.
-* 1.2.0: Tab-completion is now included, on supporting systems:
-  * Local site and environment names.
-  * Remote directory and file names.
+* 1.2.0: Tab-completion of local site and environment names.
 
 ---
 
@@ -39,9 +40,9 @@ Further instructions will then be displayed.
 panssh site.env
 ```
 
-### Non-Interactive
+### Non-interactive
 
-##### From command-line:
+##### From the command line:
 ```
 panssh site.env "command1; command2; ..."
 ```
@@ -50,6 +51,12 @@ panssh site.env "command1; command2; ..."
 panssh site.env < script.sh
 echo "commands" | panssh site.env
 ```
+##### One of PanSSH's commands, e.g. in a script:
+```
+panssh site.env -d copy web/sites/default/settings.php local:backup/
+panssh site.env --do copyr "local:$dir" web/themes/
+```
+The exit status shows whether it succeeded. Relative remote paths start from `/code`.
 
 - `site` — the Pantheon site name.
 - `env` — the environment identifier (`dev`, `test`, `live`, or multidev ID).
@@ -58,54 +65,55 @@ echo "commands" | panssh site.env
 
 ## 🧰 Commands
 
-### Standard
-- Use shell commands in the normal way.
-- Type `exit` to close the interactive session.
+In the remote shell, use commands in the normal way, and type `exit` to end the session.
 
-### Built-in commands
-- `.help` — Display usage information and command list.
+### PanSSH commands
 
-- `.vw <filepath>` — View a remote file (download and open in viewer/editor).
-- `.ed <filepath>` — Edit a remote file (download, edit locally, upload).
-- `.ls` — Toggle automatic `ls` after directory change.
+Press **Ctrl-]** to open the local `panssh>` prompt, then type one of these. Tab-completion works for command names, and for remote and local file names.
 
-- `.copy [local:]<source> [local:]<target>` — Copy files to/from the remote site.
-- `.copyr [local:]<source> [local:]<target>` — Recursively copy directories/files to/from the remote site.
-- `.rsync [options] [local:]<source> [local:]<target>` — Run rsync.
+- `edit <file>` — Edit a remote file in your local editor (alias `ed`).
+- `view <file>` — View a remote file in your local editor (`vw`).
+- `copy <source>... <target>` — Copy files to or from the remote (`cp`).
+- `copyr <source>... <target>` — Copy directories and their contents (`cr`).
+- `rsync [options] <source>... <target>` — Run rsync with your own options (`rs`).
+- `send-key` — Send Ctrl-] itself to the remote. Pressing Ctrl-] twice does the same.
+- `help` — Show the command list.
 
-### Copying directories and files to or from the remote site.
+The prompt stays open for further commands. Press Enter on an empty line, or Ctrl-D, to return to the remote shell, which is then redrawn as it was.
 
-* The `.copy` command runs rsync with its `preserve modification times`, `compress` and `progress` options enabled.
-* The `.copyr` command adds rsync's `recursive` option, but is otherwise identical to `.copy`.
+In the remote shell, `.ls` turns automatic directory listing (after each change of directory) on or off.
 
-* The `.rsync` command runs rsync with only the options you specify.
-  
-All three commands require that either the source or target path be prefixed by `local:` in order to indicate the required transfer direction.
+### Editing files
 
-Examples:
+The file is downloaded, opened in your editor, and uploaded when the editor exits, if it was changed. If the remote file was changed meanwhile, you're asked before it's overwritten. Changes which can't be uploaded are kept locally, in `~/.panssh/unsaved/`.
 
-To the copy the local file `settings.php` to the remote current directory you could use:
+### Copying files and directories
+
+Local paths start with `local:`, and all others are remote. Either the target or all of the sources must be local.
+
+- `copy` runs rsync with its options to keep modification times, compress, and show progress.
+- `copyr` adds rsync's `recursive` option, but is otherwise identical to `copy`.
+- `rsync` runs rsync with only the options you give.
+
+For example, to copy the local file `settings.php` to the remote current directory:
 ```
-.copy local:settings.php ./
+copy local:settings.php ./
 ```
 
-To recursively copy all files and sub-directories from remote path `web/sites/default/files/` to local path `/tmp/files/` you could use:
+To copy all files and sub-directories from the remote `web/sites/default/files/` to the local `/tmp/files/`:
 ```
-.copyr web/sites/default/files/ local:/tmp/files/
+copyr web/sites/default/files/ local:/tmp/files/
 ```
 
 ---
 
 ## ✅ Requirements
 
-- A Pantheon user account with SSH access configured.
-- SSH client with a key pair registered in your Pantheon account.
-- Bash 4.3+. On MacOS, install it with [Homebrew](https://formulae.brew.sh/formula/bash): `brew install bash`
-- Common Linux/Unix utilities.
-- For local file viewing / editing:
-  - Either `nano` or `vim` available via $PATH$, or a suitably configured `$EDITOR`.
-  - Standard `scp` and `shasum` utilities.
-- For copying files to/from remote: rsync.
+- A Pantheon user account, with an SSH key registered.
+- Python 3.9 or later. Only its standard library is used.
+- An SSH client.
+- rsync, for copying files.
+- For viewing and editing files: `nano` or `vim` on your PATH, or `$EDITOR` set to your editor.
 - [Terminus CLI](https://pantheon.io/docs/terminus) (needed only to fetch a list of your accessible sites).
 
 ---
@@ -139,23 +147,11 @@ Run it as just `panssh` to see further instructions.
 
 ### Optional: tab-completion of local site and environment names
 
-Copy the `panssh` completion script from `bash-completion/` to the `bash-completions/completions` directory on your system.
+Copy the `panssh` completion script from `bash-completion/` to the `bash-completion/completions` directory on your system.
 * For recent Ubuntu distributions, you can probably use `/usr/local/share/bash-completion/completions/`
-* For MacOS, maybe `/opt/homebrew/etc/bash_completion.d/` or `usr/local/etc/bash_completion.d`, depending on your system.
+* For MacOS, maybe `/opt/homebrew/etc/bash_completion.d/` or `/usr/local/etc/bash_completion.d`, depending on your system.
 
 Test tab-completion by entering `panssh ` then pressing the tab key (create a sites configuration file first).
-
-### Optional: tab-completion of remote directory and file names
-
-* **On MacOS:**
-  * You will need [bash-completion](https://formulae.brew.sh/formula/bash-completion) or [bash-completion@2](https://formulae.brew.sh/formula/bash-completion@2)
-
-Copy `readx.source.sh` to one of:
-  * The same location as the main `panssh` script.
-  * A subdirectory `../lib/panssh` relative to the location of the main `panssh` script.
-    * For example: `/usr/local/lib/panssh/` if `panssh` itself is in `/usr/local/bin/`
-
-Test tab-completion by using `panssh` to connect to a Pantheon site, then press the tab key once or twice - the remote directory contents should be listed.
 
 ---
 
@@ -175,25 +171,29 @@ terminus site:list --format=csv --fields=name,id > $HOME/.panssh.sites
 
 This file maps Pantheon site names to their site IDs, which are used to form SSH host and user names.
 
+Optional environment variables:
+- `PANSSH_KEY` — a different key for the local prompt, e.g. `PANSSH_KEY='^G'` for Ctrl-G.
+- `EDITOR` — your editor, for `edit` and `view`.
+
 ---
 
 ## ✨ Features
 
-- Most things will just work as you would expect. A few won't (see limitations, below).
+- A real terminal: full-screen and interactive programs work, and window resizing is passed on.
 - Local viewing and editing of remote files, with automatic download and upload.
+- Copying files and directories to and from the site, with rsync.
+- Command history, kept locally between sessions (in `~/.panssh/`).
 - Non-interactive execution from local scripts or piped input.
-- Arrow-key command history for the current session.
-- Local tab-completion of site and environment names.
-- Tab-completion of remote directory and file names.
-- Optional automatic listing of directory contents after switching directory.
-- Uses persistent SSH connections for best responsiveness.
+- Tab-completion of site and environment names, and of file names at the local prompt.
+- One SSH connection is shared for everything, for the best responsiveness.
+- If the connection is lost or the terminal closed, anything left running on the remote is stopped.
 
 ---
 
 ## ⚠️ Limitations
 
-- No support for interactive input (`more`, `rm -i`, `drush` confirmation prompts, etc). Some such programs will act as if ENTER was pressed and use a default value. Others will simply not work.
-- Some behaviours will differ compared with a real interactive SSH session.
+- The remote `HOME` is set to a writable directory under `/tmp`, since the site's own home directory isn't writable. Files there may not last.
+- No port or X11 forwarding.
 - **Relies on discoverable but publicly undocumented features of Pantheon's SSH service, and their user and host naming conventions.**
 
 ---

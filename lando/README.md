@@ -22,8 +22,8 @@ curl -so .lando.panssh.yml https://raw.githubusercontent.com/andyinman/panssh/re
     ⚙️ In either case, see: https://docs.lando.dev/landofile/#configuration for further information. You may need to create `~/.lando/config.yml` if it is currently missing or empty.
 
 3. Run `lando rebuild` to apply the changes. This will download and install the relevant components into your Lando application:
-   * PanSSH scripts.
-   * Supporting OS packages.
+   * The PanSSH script.
+   * Supporting OS packages (Python, rsync, nano and bash-completion).
    * PanSSH sites configuration file (runs Terminus).
 
 ## Commands provided:

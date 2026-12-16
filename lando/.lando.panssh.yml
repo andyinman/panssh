@@ -13,14 +13,11 @@ services:
   appserver:
     build_as_root:
       - echo "PanSSH installation..."
-      # PanSSH  main script.
+      # PanSSH script.
       - curl -so /usr/local/bin/panssh https://raw.githubusercontent.com/andyinman/panssh/refs/heads/lando/panssh
       - chmod +x /usr/local/bin/panssh
-      # PanSSH readx utility script.
-      - mkdir -p /usr/local/lib/panssh/
-      - curl -so /usr/local/lib/panssh/readx.source.sh https://raw.githubusercontent.com/andyinman/panssh/refs/heads/lando/readx.source.sh
-      # Bash tab-completion support and basic editor.
-      - apt-get -qqq update && apt-get -qqq install bash-completion nano
+      # Python to run it, rsync for copying files, bash tab-completion support and a basic editor.
+      - apt-get -qqq update && apt-get -qqq install python3 rsync bash-completion nano
       # Bash-completion support for the panssh command (and other commands available via `lando ssh`).
       #   For this to work, we would have to either uncomment /etc/bash.bashrc "enable bash completion" section,
       #   or include the equivalent in ~/.bashrc or some other suitable location.
@@ -34,10 +31,10 @@ services:
 tooling:
   panssh:
     service: appserver
-    description: "Opens an emulated interactive SSH connection to a Pantheon site/environment."
+    description: "Opens an interactive SSH session on a Pantheon site/environment."
     usage: $0 panssh <site>.<env>
     cmd: panssh
   pssh:
     service: appserver
-    description: "Opens an emulated interactive SSH connection to the related site and environment matching your git branch."
+    description: "Opens an interactive SSH session on the related site and environment matching your git branch."
     cmd: br="$(git branch --show-current)"; test "$br" = "master" && br="dev"; panssh "$PANTHEON_SITE_NAME.$br"

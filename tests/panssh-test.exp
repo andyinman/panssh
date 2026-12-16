@@ -1,337 +1,510 @@
 #!/usr/bin/expect -f
-# panssh-test.exp
-# Simple PanSSH interactive test harness
+# Tests for PanSSH. Run from the repo root.
+# Connects to a real site: PANSSH_HOST, default ngd11.dev.
 
-# -------------------------------
-# Helper procedures
-# -------------------------------
-
-# Await expected output. Mode is -gl (glob pattern, default) or -ex (exact).
-proc await {expected {limit 5} {mode -gl}} {
-    expect -timeout $limit $mode $expected {
-        #puts "\n✅ Found `$expected`"
-    } timeout {
-        puts "\n❌ Timeout ($limit) awaiting: `$expected`"
-        exit 1
-    }       
-}
-
-# Send a command, await result then await the next prompt.
-proc send_cmd {cmd {expected ""} {limit 1} {sleep 0}} {
-    global PROMPT
-
-    if {$cmd ne ""} {
-        #puts "Sending: $cmd\n"
-        send "$cmd\r"
-        # @todo Only need this when using READX.
-        # Prompt and command is echoed to stdout in panssh main script.
-        # We consume that output here (twice!)
-        # The command is matched exactly, so may contain glob characters.
-        await $PROMPT 1; await $cmd 1 -ex
-        await $PROMPT 1; await $cmd 1 -ex
-
-        # Sometimes needed.
-        sleep $sleep
-    }
-
-    if {$expected ne ""} {
-        #puts "Expecting: $expected"
-        await $expected $limit
-    }
-
-    #puts "Expecting PROMPT"
-    await $PROMPT $limit
-}
-
-# Non-fatal check: report result, count failures (reported at the end).
+set host [expr {[info exists env(PANSSH_HOST)] ? $env(PANSSH_HOST) : "ngd11.dev"}]
+set script_dir [file dirname [file normalize [info script]]]
+set env(PATH) "$script_dir/bin:$env(PATH)"
+set env(TERM) xterm-256color
+set timeout 15
+set stty_init "rows 40 cols 111"
 set FAILURES 0
+set results {}
+# Names are unique to this run, so that runs can't interfere with each other.
+set id [pid]
+set T "/tmp/panssh-test-$id"
+
+# The sessions' output goes to a log file, not to our terminal, which their
+# control sequences (and our terminal's replies to them) would otherwise upset.
+set logfile "/tmp/panssh-test-$id.log"
+log_user 0
+log_file -noappend $logfile
+puts "Testing on $host. Session output is logged in $logfile\n"
+
+# Use a temporary HOME, so that the real command history isn't touched.
+set home "/tmp/panssh test 100% $id"
+file delete -force $home
+file mkdir $home
+file copy "$env(HOME)/.panssh.sites" "$home/.panssh.sites"
+set env(HOME) $home
+
+# Fake editor, given as a command with an option, and a path containing spaces.
+# It runs whatever the current test wrote to $home/action, with the file as $f.
+proc write_file {path content} { set h [open $path w]; puts $h $content; close $h }
+write_file "$home/fake editor" {#!/usr/bin/env bash
+f="${@: -1}"
+echo "args: ${*:1:$#-1}" > "$HOME/args"
+source "$HOME/action"}
+file attributes "$home/fake editor" -permissions 0755
+set env(EDITOR) "'$home/fake editor' --opt"
+proc editor {action} { global home; write_file "$home/action" $action }
+
 proc check {ok description} {
-    global FAILURES
-    if {$ok} {
-        puts "\n✅ $description"
-    } else {
-        puts "\n❌ FAILED: $description"
+    global FAILURES results
+    set line "[expr {$ok ? "✅" : "❌ FAILED:"}] $description"
+    lappend results $line
+    puts $line
+    if {!$ok} { incr FAILURES }
+}
+# Send text, then check that the pattern (regexp) appears.
+# Patterns must not match the echoed input: split words with "" in commands.
+proc try {description text pattern} {
+    send -- $text
+    expect -re $pattern { check 1 $description } \
+        timeout { check 0 "$description (timeout)" } \
+        eof { check 0 "$description (session ended)" }
+}
+# Press Ctrl-] and wait for the local prompt.
+proc open_local {} { send "\x1d"; expect "panssh> "; sleep 0.1 }
+# Open the local prompt, give a command, then check for the pattern.
+proc local {description cmd pattern} {
+    send "\x1d"
+    expect "panssh> " {} timeout { check 0 "$description (no local prompt)"; return }
+    sleep 0.1
+    try $description "$cmd\r" $pattern
+}
+# Await the remote prompt, which is redrawn after a local command.
+proc back {{description ""}} {
+    expect -re {/[^\r\n]*\$ (\x1b\[K)?$} { if {$description ne ""} { check 1 $description } } \
+        timeout { check 0 "$description (remote prompt not redrawn)" }
+}
+# After an error or help, we stay at the local prompt: check that, then leave it.
+proc leave {{description ""}} {
+    expect "panssh> " { if {$description ne ""} { check 1 $description } } \
+        timeout { check 0 "$description (left the local prompt)"; return }
+    sleep 0.1
+    send "\r"
+    back
+}
+# Run a command in a separate, non-interactive call.
+proc remote {cmd} {
+    global host
+    # Not stderr: ssh reports there when it adds a host key.
+    catch {exec ./panssh $host $cmd 2>/dev/null} output
+    return $output
+}
+# Start a session. Without one, the remaining tests would only time out.
+proc start {description} {
+    global host spawn_id spawn_out
+    uplevel #0 {spawn ./panssh $host}
+    expect -re {Connected to .*\$ $} {} timeout {
+        check 0 $description; finish "Stopped: no session."
+    } eof {
+        check 0 $description; finish "Stopped: no session."
+    }
+    check 1 $description
+    # Note its socket directory and remote directory, from the running ssh's
+    # command line, to check later that they were removed.
+    catch {exec pgrep -a -P [exp_pid]} children
+    if {[regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+)/ssh } $children - dir]} {
+        lappend ::socket_dirs $dir
+    } else { check 0 "$description: socket directory found" }
+    if {[regexp {(/[^ ']+/\.panssh-[0-9a-f]{16})/rc} $children - dir]} {
+        lappend ::remote_dirs $dir
+    } else { check 0 "$description: remote directory found" }
+}
+# Wait for the session to end, after it was told to or its terminal was closed.
+# Returns the result of wait. If it doesn't end, it's killed rather than waited
+# for forever.
+proc end_session {{seconds 30}} {
+    global spawn_id
+    set pid [exp_pid]
+    # Not if the test has closed its terminal already.
+    catch {expect -timeout $seconds eof {} timeout { catch {close} }}
+    for {set i 0} {$i < $seconds * 10} {incr i} {
+        # Still ours until waited for, even after exiting (as a zombie).
+        if {[catch {exec ps -o stat= -p $pid} stat] || [string match Z* $stat]} {
+            return [wait]
+        }
+        after 100
+    }
+    check 0 "Session ends (killed after $seconds seconds)"
+    catch {exec kill -9 $pid}
+    return [wait]
+}
+# Clean up, show the results and exit, also when interrupted.
+proc finish {{reason ""}} {
+    global FAILURES results home T edit_dirs_before socket_dirs remote_dirs logfile spawn_id
+    trap SIG_DFL {SIGINT SIGTERM SIGHUP}
+    if {$reason ne ""} {
+        puts "\n$reason"
         incr FAILURES
+        if {[info exists spawn_id] && ![catch {exp_pid}]} { end_session 10 }
     }
-}
-
-# Non-fatal check of a condition on the remote, e.g. {[ -f /tmp/x ]}
-# Markers are split with "" so that the echoed command line doesn't match.
-proc remote_check {condition description} {
-    global PROMPT
-    send "if $condition; then echo _T\"\"RUE_; else echo _F\"\"ALSE_; fi\r"
-    await_marker $description
-}
-
-# Non-fatal check of tab-completion: type $typed, press TAB, then check that
-# the completed command line succeeds, e.g. typed "test -f /tmp/my-fi"
-proc completion_check {typed description} {
-    send "$typed\t"
-    # Allow time for the completion's remote call to finish.
-    sleep 3
-    send " && echo _T\"\"RUE_ || echo _F\"\"ALSE_\r"
-    await_marker $description
-}
-
-# Await _TRUE_ or _FALSE_ output, report the check result, await the prompt.
-# The echoed command line can't match the markers, so no need to consume it.
-proc await_marker {description} {
-    global PROMPT
-    expect -timeout 8 "_TRUE_" {
-        check 1 $description
-    } "_FALSE_" {
-        check 0 $description
-    } timeout {
-        puts "\n❌ Timeout awaiting result for: $description"
-        exit 1
+    remote "rm -rf '$T' ~/tilde-test"
+    if {$reason eq ""} {
+        set left ""
+        if {[llength $remote_dirs] > 0} {
+            set left [remote "ls -d [join [lmap dir $remote_dirs {string cat ' $dir '}]] 2>/dev/null; true"]
+        }
+        check [expr {[llength $remote_dirs] > 0 && $left eq ""}] "No remote session files left"
+        check [expr {[llength [lmap dir $socket_dirs {expr {[file exists $dir] ? $dir : [continue]}}]] == 0}] "No local socket directories left"
+        check [string equal [edit_dirs] $edit_dirs_before] "No local temporary files left"
     }
-    await $PROMPT 2
+    file delete -force $home
+    puts "\n\n===== RESULTS ====="
+    foreach line $results { if {![string match ✅* $line]} { puts $line } }
+    puts "\n[expr {[llength $results] - $FAILURES}] passed, $FAILURES failed."
+    if {$FAILURES > 0} {
+        puts "Session output: $logfile"
+    } else {
+        log_file
+        file delete $logfile
+    }
+    exit [expr {$FAILURES > 0}]
 }
+trap {finish "Interrupted."} {SIGINT SIGTERM SIGHUP}
 
-# Test file transfer between local and remote.
-proc test_file_transfer { } {
+# The user may have other sessions open, so only look at our own directories.
+set socket_dirs {}
+set remote_dirs {}
+proc edit_dirs {} { return [lsort [glob -nocomplain -types d /tmp/panssh-edit-*]] }
+set edit_dirs_before [edit_dirs]
 
-    set dirpath "/tmp/panssh-test"
-    set filepath "$dirpath/panssh-test.tmp"
-    set filepath2 "$dirpath/panssh-test2.tmp"
+# ----- Non-interactive -----
+check [string equal [remote {printf '<%s>' "a  b" "it's" '$x' '100%'}] "<a  b><it's><\$x><100%>"] "Non-interactive: quoting"
+check [string match "/tmp/*/.cache" [remote "printenv XDG_CACHE_HOME"]] "Non-interactive: environment exported"
+catch {exec ./panssh $host "exit 3"} - opts
+check [expr {[lindex [dict get $opts -errorcode] 2] == 3}] "Non-interactive: exit status"
+check [string equal [exec ./panssh $host << "echo one\necho two\n"] "one\ntwo"] "Non-interactive: script on stdin"
+catch {exec ./panssh [lindex [split $host .] 0].nosuchenv true 2>@1} - opts
+check [expr {[dict get $opts -code] != 0}] "Failed connection: non-zero status"
 
-    # Create/check remote test directory and create files.
-    send_cmd "mkdir -p $dirpath && echo _OK1_" "_OK1_"
-    send_cmd "touch $filepath $filepath2 && echo _OK2_" "_OK2_"
+# ----- One PanSSH command, with -d or --do -----
+set D "$home/do dir"
+file mkdir $D
+write_file "$D/up 1.txt" "one"
+remote "mkdir -p '$T/do' && echo remote > \"$T/do/it's \\\$x\""
+check [expr {![catch {exec ./panssh $host -d help 2>@1} out] && [string match "*PanSSH commands:*" $out]}] "--do: help"
+# Relative remote paths start from /code, as an interactive session does.
+check [expr {![catch {exec ./panssh $host --do cp "..$T/do/it's \$x" "local:$D/" 2>/dev/null} out]}] "--do: copy from remote, relative path"
+check [string equal [exec cat "$D/it's \$x"] "remote"] "--do: copy from remote, content"
+check [expr {![catch {exec ./panssh $host -d "copy 'local:$D/up 1.txt' '$T/do/'"} out] && $out eq ""}] "--do: copy to remote, one string, no progress shown"
+check [string equal [remote "cat '$T/do/up 1.txt'"] "one"] "--do: copy to remote, content"
+catch {exec ./panssh $host -d copy nosuch "local:$D/" 2>/dev/null} - opts
+check [expr {[dict get $opts -code] != 0}] "--do: failed copy, non-zero status"
+catch {exec ./panssh $host -d frob 2>@1} out opts
+check [expr {[dict get $opts -code] != 0 && [string match "*Unknown command: frob*" $out]}] "--do: unknown command"
+editor {echo edited > "$f"}
+spawn ./panssh $host -d edit "$T/do/new"
+check [expr {[lindex [end_session] 3] == 0}] "--do: edit, status"
+check [string equal [remote "cat '$T/do/new'"] "edited"] "--do: edit, content"
+editor {cat "$f"}
+spawn ./panssh $host --do vw "$T/do/new"
+try "--do: view" "" {edited}
+check [expr {[lindex [end_session] 3] == 0}] "--do: view, status"
 
-    # Set up local: empty test directory.
-    exec rm -rf $dirpath
-    exec mkdir -p $dirpath
+# ----- Interactive -----
+start "Connects and shows prompt"
+try "Starts in /code" "echo \"<\$PWD>\"\r" {</code>}
+try "Window size" "echo \"<\$(stty size)>\"\r" {<40 111>}
+try "Variables and functions persist (1)" "X=kept; f() { echo \"<\$X \$PWD>\"; }; mkdir -p '$T/dir  one'; cd '$T/dir  one'; echo o\"\"k1\r" {ok1}
+try "Variables and functions persist (2)" "f\r" "<kept $T/dir  one>"
+try "Previous exit status" "(exit 5)\recho \"<\$?>\"\r" {<5>}
+try "Interactive input (1)" "read -p 'Su''re? ' a; echo \"<\$a>\"\r" {Sure\? }
+try "Interactive input (2)" "yes\r" {<yes>}
+try "UTF-8 input editing" "echo '<héx\u007f\u007fey>'\r" {\n[^\n]*<hey>}
 
-    # Copy test file from remote to local.
-    send_cmd ".copy $filepath local:$filepath" "" 8
-    check [file exists $filepath] ".copy single file from remote to local"
-    # Delete remote test file.
-    send_cmd "rm $filepath && echo _OK4_" "_OK4_"
+try "Ctrl-C (start command)" "echo st\"\"arted; sleep 300\r" {started}
+sleep 0.5
+try "Ctrl-C stops a command, session continues" "\003echo \"<\$?>\"\r" {<130>}
 
-    # Copy test file from local to remote.
-    send_cmd ".copy local:$filepath $filepath" "" 8
-    remote_check "\[ -f $filepath \]" ".copy single file from local to remote"
+try "less (open)" "seq 500 | less\r" {\n38\s}
+try "less (quit)" "qecho o\"\"k2\r" {ok2}
+send "vim -u NONE v.txt\r"; sleep 2
+send "ihello from vim\033"; sleep 0.5; send ":wq\r"; sleep 1
+try "vim: create and save a file" "echo \"<\$(cat v.txt)>\"\r" {<hello from vim>}
 
-    # Copy multiple files from remote to local.
-    exec rm -f $filepath $filepath2
-    send_cmd "touch $filepath && echo _OK7_" "_OK7_"
-    send_cmd ".copy $filepath $filepath2 local:$dirpath/" "" 8
-    check [expr {[file exists $filepath] && [file exists $filepath2]}] \
-        ".copy multiple files from remote to local"
+try "Completion: set up" "touch 'my file' \"it's\"; echo o\"\"k3\r" {ok3}
+send "test -f my\t"; sleep 1
+try "Completion: name with space" "&& echo t\"\"rue1 || echo f\"\"alse1\r" {true1}
+send "test -f it\\'\t"; sleep 1
+try "Completion: name with single quote" "&& echo t\"\"rue2 || echo f\"\"alse2\r" {true2}
 
-    # Run .rsync with multiple separate options, local to remote.
-    send_cmd "rm -f $filepath $filepath2 && echo _OK8_" "_OK8_"
-    send_cmd ".rsync -t -v local:$filepath $filepath" "" 8
-    remote_check "\[ -f $filepath \]" ".rsync with multiple options, local to remote"
+stty rows 50 columns 90 < $spawn_out(slave,name)
+exec kill -WINCH [exp_pid]
+sleep 2
+try "Window resize" "echo \"<\$(stty size) \$COLUMNS>\"\r" {<50 90 90>}
 
-    # Copy a file with a space in its name, quoted, from remote to local.
-    send_cmd "touch \"$dirpath/my file.tmp\" && echo _OK9_" "_OK9_"
-    send_cmd ".copy \"$dirpath/my file.tmp\" local:$dirpath/" "" 8
-    check [file exists "$dirpath/my file.tmp"] \
-        ".copy quoted file name with space, remote to local"
+send "exit 7\r"
+expect "closed." {} timeout {}
+check [expr {[lindex [end_session] 3] == 7}] "Exit status of session"
 
-    # Copy a file with a space in its name, backslash-escaped, local to remote.
-    send_cmd ".copy local:$dirpath/my\\ file.tmp $dirpath/copied\\ file.tmp" "" 8
-    remote_check "\[ -f \"$dirpath/copied file.tmp\" \]" \
-        ".copy escaped file name with space, local to remote"
+# ----- Local prompt -----
+start "Session for local commands connects"
+set E "$T/edit"
+try "Local: set up" "mkdir -p $E; cd $E; r() { echo \"<\$(cat \"\$@\")>\"; }; echo o\"\"k4\r" {ok4}
+back
+send "echo par"; sleep 0.5
+local "Local: help" "help" {PanSSH commands:.*PANSSH_KEY=[^\r]*\r}
+try "Local: prompt stays open after help" "" {panssh> }
+sleep 0.1; send "\r"
+try "Local: partly typed remote command is redrawn" "" {\$ [^\r\n]*echo par}
+try "Local: partly typed remote command still works" "tial\"\"ly\r" {partially}
+back
+local "Local: empty line" "" {\$ }
+local "Local: unknown command" "rm x" {Unknown command: rm}
+expect "panssh> "; sleep 0.1
+try "Local: another command after an error" "edit 'x\r" {Unmatched quote}
+leave "Local: prompt stays open after errors"
+open_local
+send "junk"; sleep 0.2; send "\003"
+leave "Local: Ctrl-C clears the line, prompt stays open"
+open_local
+send "\x04"; back "Local: Ctrl-D returns to the remote prompt"
+try "Remote: hint for dot-commands" ".edit x\r" {Press Ctrl-\] first}
+back
 
-    # Finish: Remove local and remote test directories and files.
-    exec rm -rf $dirpath
-    send_cmd "rm -rf $dirpath && echo _OK10_" "_OK10_"
+send "cat -v\r"; sleep 1
+open_local; send "\x1d"
+sleep 1
+try "Local: key pressed twice is sent to the remote" "\r" {\^\]}
+send "\003"; back
+
+try "less: open" "seq 500 | less\r" {\n38\s}
+local "less: local help" "help" {Press Enter}
+expect "panssh> "; sleep 0.1; send "\r"
+try "less: screen redrawn afterwards" "" {\n38\s}
+send "q"; back
+
+# The remote must not be able to start a local command, and nor must a paste.
+editor {echo bad > "$HOME/forged"}
+try "Security: remote output containing the key" "printf '\\035edit x\\r\\n'; echo o\"\"k5\r" {ok5}
+send "\x1dedit forged\r"
+expect -timeout 3 "panssh> " { check 0 "Security: pasted key is ignored" } timeout { check 1 "Security: pasted key is ignored" }
+send "\x15\r"; sleep 1
+try "Security: session continues after paste" "echo o\"\"k13\r" {ok13}
+back
+check [expr {![file exists "$home/forged"]}] "Security: editor not opened"
+
+# ----- edit and view -----
+editor {echo created > "$f"}
+local "edit: create a file, awkward name" "edit \"a  b's \\\$x.txt\"" {\r\n}
+leave
+try "edit: new file's content" "r \"a  b's \\\$x.txt\"\r" {<created>}
+
+editor {printf 'more' >> "$f"}
+try "edit: file set up" "printf 'x\\0\\377' > real.bin; chmod 640 real.bin; ln -s real.bin link; echo o\"\"k6\r" {ok6}
+back
+open_local
+send "ed\t"; sleep 0.3; send "li\t"; sleep 1
+send "\r"; leave "edit: command and file name completed"
+try "edit: exact content, permissions and symlink kept" "echo \"<\$(od -An -c real.bin | tr -d ' ') \$(stat -c %a real.bin) \$(readlink link)>\"\r" {<x\\0377more 640 real.bin>}
+check [string equal [exec cat "$home/args"] "args: --opt"] "edit: editor options"
+back
+
+editor {true}
+local "edit: unchanged file" "edit real.bin" {has not changed}
+leave
+local "edit: new file not saved" "edit never" {has not changed}
+leave
+try "edit: new file not created" "ls never; echo \"<\$?>\"\r" {<2>}
+back
+
+editor {printf 'Type: '; read -r x; echo "got $x" > "$f"}
+local "edit: editor starts" "edit keys" {Type: }
+send "hello\r"; leave "edit: returns to the local prompt"
+try "edit: keyboard went to the editor" "r keys\r" {<got hello>}
+
+editor {trap 'echo interrupted > "$f"; exit 0' INT; echo READY; sleep 20}
+back
+local "edit: editor ready for Ctrl-C" "edit int" {READY}
+sleep 0.5; send "\003"; leave "edit: session continues after Ctrl-C"
+try "edit: Ctrl-C went to the editor" "r int\r" {<interrupted>}
+
+editor {sleep 4; echo EDITOR-DONE}
+try "edit: background output set up" "(sleep 2; echo LA\"\"TE) &\r" {\[1\]}
+back
+local "edit: editor finished" "edit keys" {EDITOR-DONE}
+expect -re {LATE|panssh> } { check [string equal $expect_out(0,string) "panssh> "] "edit: remote output held back while editing" }
+sleep 0.1
+try "edit: remote output shown afterwards" "\r" {LATE}
+back
+
+try "Completion: set up" "touch 'my file' \"it's\" \$'ev\\eil'; mkdir -p 'sub dir'; touch 'sub dir/inner'; touch ~/tilde-test; echo o\"\"k7\r" {ok7}
+editor {echo "name:<${f##*/}>"}
+back
+send "\x1d"
+foreach {typed name} [list "my" "my file" "it\\'" "it's" "\"my f" "my file" "sub\tin" "inner" "~/tilde-t" "tilde-test"] {
+    expect "panssh> "; sleep 0.1
+    send "view "
+    foreach part [split $typed "\t"] { send "$part\t"; sleep 1 }
+    try "Completion: $name ([string map {\t <Tab>} $typed])" "\r" "name:<$name>"
 }
+expect "panssh> "; sleep 0.1
+send "view ev\t"; sleep 1
+try "Completion: name with control character not offered" "\r" {File not found}
+leave
 
-# Test tab-completion of remote file names.
-proc test_completion { } {
-    global PROMPT site environment
+try "Completion: several matches, set up" "touch 'al 1' 'al 2'; echo o\"\"k12\r" {ok12}
+back
+open_local
+send "view al"; send "\t"; sleep 1; send "\t"; sleep 1
+try "Completion: several matches are listed" "\t" {\nal 1  al 2\r\npanssh> view al}
+send "2\t"; sleep 1
+try "Completion: one of several matches" "\r" "name:<al 2>"
+leave
 
-    set dirpath "/tmp/panssh-test-completion"
-    # Two spaces: checks that the remote current directory is tracked exactly.
-    set subdir "$dirpath/dir  one"
+editor {chmod u+w "$f"; echo changed > "$f"; cat "$f"}
+local "view: opens file" "view keys" {changed}
+leave
+try "view: doesn't upload" "r keys\r" {<got hello>}
+back
+local "view: missing file" "view nosuch" {File not found}
+leave
+local "edit: directory" "edit ." {Not a regular}
+leave
+local "edit: extra arguments refused" "edit keys -c x" {Usage: }
+leave
+local "edit: missing directory" "edit no/such" {Directory not found}
+leave
+try "edit: file not writable, set up" "chmod 444 keys; echo o\"\"k8\r" {ok8}
+back
+local "edit: file not writable" ".edit keys" {View it instead}
+try "edit: view it instead" "\r" {changed}
+leave
 
-    # Set up remote files.
-    send_cmd "mkdir -p \"$subdir\" && echo _OK1_" "_OK1_"
-    send_cmd "touch \"$dirpath/my file.tmp\" \"$subdir/inner-file.tmp\" && echo _OK2_" "_OK2_"
-    send_cmd "touch ~/panssh-tilde-test.tmp && echo _OK3_" "_OK3_"
+editor "echo mine > \"\$f\"; ./panssh $host 'echo theirs > $E/conflict'"
+try "edit: conflict set up" "echo old > conflict; echo o\"\"k9\r" {ok9}
+back
+local "edit: conflict detected" "edit conflict" {Overwrite it\? \[n\] }
+try "edit: conflict, my changes kept locally" "n\r" {were kept in: [^\r]*/unsaved/}
+leave
+try "edit: conflict, theirs not overwritten" "r conflict\r" {<theirs>}
+check [string equal [exec cat {*}[glob "$home/.panssh/unsaved/*/conflict"]] "mine"] "edit: content of kept file"
+try "edit: conflict set up again" "echo old > conflict; echo o\"\"k10\r" {ok10}
+back
+local "edit: conflict again" "edit conflict" {Overwrite it\? \[n\] }
+send "y\r"; leave
+try "edit: overwritten" "r conflict\r" {<mine>}
 
-    # File name containing a space.
-    completion_check "test -f $dirpath/my" "Tab-complete file name with space"
+editor "echo lost > \"\$f\"; ./panssh $host 'chmod 444 $E/readonly'"
+try "edit: failed upload set up" "echo old > readonly; echo o\"\"k11\r" {ok11}
+back
+local "edit: failed upload, changes kept" "edit readonly" {Failed to upload.*were kept in: .*/readonly\r}
+leave
 
-    # Path starting with ~/
-    completion_check "test -f ~/panssh-tilde" "Tab-complete path starting with ~/"
+editor {echo 'work in progress' > "$f"; echo READY; sleep 20}
+local "edit: editor open when terminal closes" "edit closing" {READY}
+close
+end_session
+sleep 2
+check [string equal [exec cat {*}[glob -nocomplain "$home/.panssh/unsaved/*/closing"] /dev/null] "work in progress"] "edit: terminal closed, changes kept"
 
-    # Typed text must not be executed on the remote during completion.
-    # Ctrl-U clears the line after completion, so it isn't executed on ENTER.
-    send "echo x`touch\${IFS}$dirpath/injected`\t"
-    sleep 3
-    send "\x15"
-    remote_check "! \[ -e $dirpath/injected \]" \
-        "Tab-completion does not execute typed text"
+# ----- copy, copyr and rsync -----
+set LD "$home/local dir"
+file mkdir "$LD/tree/sub"
+write_file "$LD/up 1.txt" "one"; write_file "$LD/up 2.txt" "two"; write_file "$LD/tree/sub/it's" "deep"
+start "Session for copying connects"
+set C "$T/copy  dir"
+try "copy: set up" "mkdir -p '$C/empty'; cd '$C'; r() { echo \"<\$(cat \"\$@\")>\"; }; echo remote > \"it's \\\$1.txt\"; echo a > a1.log; echo b > a2.log; echo o\"\"k20\r" {ok20}
+back
 
-    # Current directory containing a space.
-    set PROMPT [exec bash tests/get-prompt.sh $site $environment $subdir]
-    send_cmd "cd \"$subdir\" && echo _OK4_" "_OK4_"
-    completion_check "test -f inner" "Tab-complete in directory with space"
+local "copy: remote to local" "copy \"it's \\\$1.txt\" 'local:$LD/'" {100%}
+leave "copy: local prompt stays open afterwards"
+check [string equal [exec cat "$LD/it's \$1.txt"] "remote"] "copy: remote to local, content"
+local "copy: local to remote" "copy 'local:~/local dir/up 1.txt' renamed\\ file" {100%}
+leave
+try "copy: local to remote, content" "r renamed\\ file\r" {<one>}
+back
+local "copy: local pattern" "cp 'local:$LD/up*' empty/" {up 2}
+leave
+try "copy: local pattern, files" "echo \"<\$(ls -m empty)>\"\r" {<up 1.txt, up 2.txt>}
+back
+local "copy: remote pattern" "copy *.log 'local:$LD/tree/'" {a2.log}
+leave
+check [string equal [lsort [glob -tails -directory "$LD/tree" *.log]] "a1.log a2.log"] "copy: remote pattern, files"
 
-    # Clean up, return to /code.
-    set PROMPT [exec bash tests/get-prompt.sh $site $environment /code]
-    send_cmd "cd /code && rm -rf $dirpath ~/panssh-tilde-test.tmp && echo _OK5_" "_OK5_"
+local "copyr: directory to remote" "copyr 'local:$LD/tree' ./" {sub/it's}
+leave
+try "copyr: directory to remote, content" "r \"tree/sub/it's\"\r" {<deep>}
+back
+local "copyr: final / copies only the contents" "cr 'local:$LD/tree/' contents/" {sub/it's}
+leave
+try "copyr: final /, content" "r \"contents/sub/it's\"\r" {<deep>}
+back
+local "copyr: directory from remote" "copyr tree 'local:$LD/back/'" {sub/it's}
+leave
+check [string equal [exec cat "$LD/back/tree/sub/it's"] "deep"] "copyr: directory from remote, content"
+local "rsync: own options" "rsync -rv --exclude '*.log' tree 'local:$LD/ex/'" {sent .* bytes}
+leave
+check [expr {[file exists "$LD/ex/tree/sub/it's"] && ![file exists "$LD/ex/tree/a1.log"]}] "rsync: option with separate value"
+
+local "copy: both remote" "copy a1.log b" {must start with local:}
+leave "copy: stays at local prompt after an error"
+local "copy: both local" "copy local:a local:b" {must start with local:}
+leave
+local "copy: one path" "copy a1.log" {Usage: copy}
+leave
+local "copy: missing file" "copy nosuch local:$T" {rsync failed}
+leave
+
+open_local
+send "copy a1\t"; sleep 1; send "loc\t"; sleep 1; send "~/local\\ d\t"; sleep 0.5; send "ba\t"; sleep 0.5
+try "copy: completion of remote and local names" "\r" {copy a1\.log local:~/local\\ dir/back/.*100%}
+leave
+check [file exists "$LD/back/a1.log"] "copy: completed command worked"
+
+try "copy: large file set up" "head -c 20M /dev/zero > big; echo o\"\"k21\r" {ok21}
+back
+local "copy: large file starts" "rsync -P --bwlimit=500 big 'local:$LD/'" {[0-9]% +[0-9.]+[kKM]B/s}
+sleep 0.5
+try "copy: Ctrl-C stops the copy" "\003" {Copy interrupted}
+leave "copy: session continues after Ctrl-C"
+open_local
+send "rsync -P --bwlimit=500 big 'local:$LD/'\r"; sleep 0.04
+try "copy: Ctrl-C immediately" "\003" {Copy interrupted}
+leave
+try "copy: remote shell still works" "rm big; echo o\"\"k22\r" {ok22}
+back
+
+# ----- .ls -----
+try ".ls: enable" ".ls\r" {auto-ls enabled.*a1\.log}
+back
+try ".ls: lists after cd, exit status kept" "cd tree; false\r" {a1\.log +a2\.log}
+back
+try ".ls: exit status" "false\recho \"<\$?>\"\r" {<1>}
+back
+try ".ls: disable" ".ls; cd ..; echo o\"\"k23\r" {auto-ls disabled\s+ok23\s+\S*\x1b}
+send "exit\r"; end_session
+
+# ----- A different key -----
+set env(PANSSH_KEY) "^G"
+start "PANSSH_KEY: connects"
+send "\x07"
+try "PANSSH_KEY: opens local prompt" "" {panssh> }
+sleep 0.1; send "\r"; back
+send "echo last-command\rexit\r"; end_session
+unset env(PANSSH_KEY)
+
+# ----- History, kept locally -----
+start "Second session connects"
+try "History from previous session" "\033\[A" {exit}
+send "\025"
+try "Search older history" "echo \"<\$(history | grep -c '\[v\]im -u')>\"\r" {<1>}
+send "exit\r"; end_session
+
+# ----- Terminal closed while a command is running -----
+start "Third session connects"
+try "Terminal closed (start command)" "echo st\"\"arted; sleep 4321$id\r" {started}
+sleep 1
+check [string equal [remote "pgrep -fxc 'sleep 4321$id'"] 1] "Terminal closed: command was running"
+close
+end_session
+sleep 1
+check [string match "0*" [remote "pgrep -fxc 'sleep 4321$id'"]] "Terminal closed: command was stopped"
+
+# ----- SSH connection lost while a command is running -----
+start "Fourth session connects"
+try "Connection lost (start command)" "echo st\"\"arted; sleep 4322$id\r" {started}
+# Kill only this session's shared connection: other PanSSH sessions may be open.
+set args [exec pgrep -a -P [exp_pid]]
+if {![regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+/ssh) } $args - socket]} {
+    finish "Could not find this session's connection: $args"
 }
+exec pkill -9 -f "^ssh: $socket \\\[mux\\\]"
+try "Connection lost: session ends" "" {closed\.}
+end_session
+check [string match "0*" [remote "pgrep -fxc 'sleep 4322$id'"]] "Connection lost: command was stopped"
 
-# -------------------------------
-# Start PanSSH session
-# -------------------------------
-
-
-# Get host (Pantheon site.environment) from environment, if present.
-if {[info exists env(PANSSH_HOST)]} {
-    set host $env(PANSSH_HOST)
-} else {
-    set host "ngd11.dev"
-}
-# Split host into site and environment.
-lassign [split $host .] site environment
-
-# Find directory of this script
-set editor "editor-test.sh"
-set script_dir [file dirname [info script]]
-set env(EDITOR) [file join $script_dir $editor]
-
-# Use our ssh wrapper, which ignores ~/.ssh/config (see tests/bin/ssh).
-set env(PATH) "[file normalize [file join $script_dir bin]]:$env(PATH)"
-
-# Debug: log all output to stdout
-log_user 1
-
-# ----- Non-interactive tests -----
-
-# --- Remote environment variables are exported to child processes ---
-set status [catch {exec ./panssh $host {printenv XDG_CACHE_HOME WP_CLI_CACHE_DIR}} output]
-puts "\nprintenv output: $output"
-check [expr {$status == 0 && [llength [split $output "\n"]] == 2}] \
-    "Non-interactive: XDG_CACHE_HOME and WP_CLI_CACHE_DIR are exported"
-
-# --- Failed connection gives non-zero exit status ---
-spawn ./panssh $site.nosuchenv
-expect -timeout 30 "Failed to connect" {} timeout {}
-expect -timeout 30 eof {} timeout {
-    puts "\n❌ Timeout awaiting exit after failed connection"
-    exit 1
-}
-lassign [wait] pid sid os_error status
-check [expr {$os_error == 0 && $status != 0}] \
-    "Failed connection exits with non-zero status (got $status)"
-
-# ----- Interactive tests -----
-
-set cwd "/code"
-set PROMPT [exec bash tests/get-prompt.sh $site $environment $cwd]
-
-set timeout 5
-spawn ./panssh $host
-
-# --- Welcome message and initial prompt ---
-send_cmd "" "PanSSH 1.3.3: Connected to $host" 5
-
-# --- Initial directory /code ---
-send_cmd "pwd" "/code"
-
-# --- File transfer between local and remote ---
-test_file_transfer
-
-# --- Tab-completion of remote file names ---
-test_completion
-
-# --- .help and .ls commands ---
-send_cmd ".help" "Command aliases:"
-send_cmd ".ls" "✅ auto-ls enabled" 3
-send_cmd ".ls" "🚫 auto-ls disabled"
-
-# --- cd /tmp ---
-set cwd "/tmp"
-set PROMPT [exec bash tests/get-prompt.sh $site $environment $cwd]
-send_cmd "cd $cwd && pwd" "/tmp" 5
-
-# Set file name, delete any existing file.
-set test_file "panssh-test.tmp"
-send_cmd "rm -f $test_file" "" 5
-
-# --- edit (create) file ---
-set content "Created by automated PanSSH test"
-send_cmd ".edit $test_file" "editor exit" 5
-send_cmd "cat $test_file" $content
-
-# --- view file ---
-send_cmd ".view $test_file" "editor exit" 5
-send_cmd "cat $test_file" $content
-
-# --- edit (update) file ---
-set content "Edited by automated PanSSH test"
-send_cmd ".edit $test_file" "editor exit" 5
-send_cmd "cat $test_file" $content
-
-# --- edit file (unchanged) ---
-send_cmd ".edit $test_file" "🟡 File has not changed." 8
-send_cmd "cat $test_file" $content
-
-# Clean up.
-send_cmd "rm $test_file"
-
-# -------------------------------
-# Exit
-# -------------------------------
-
-puts "\nExiting..."; sleep 1
-
-send_cmd "exit" "Connection to $host closed." "1"
-puts "\nPanSSH interactive test complete."
-
-# -------------------------------
-# Unusual HOME directory (containing a space and %)
-# -------------------------------
-
-set real_home $env(HOME)
-set odd_home "/tmp/panssh test 100%"
-file delete -force $odd_home
-file mkdir $odd_home
-file copy "$real_home/.panssh.sites" "$odd_home/.panssh.sites"
-set env(HOME) $odd_home
-
-set PROMPT [exec bash tests/get-prompt.sh $site $environment /code]
-spawn ./panssh $host
-expect -timeout 30 "Connected to $host" {
-    set connected 1
-} "Failed to connect" {
-    set connected 0
-} timeout {
-    set connected 0
-}
-check $connected "Unusual HOME: connects"
-
-if {$connected} {
-    await $PROMPT 5
-    set dirpath "/tmp/panssh-test-home"
-    send_cmd "mkdir -p $dirpath && touch $dirpath/home-file.tmp && echo _OK1_" "_OK1_" 5
-
-    # Tab-completion.
-    completion_check "test -f $dirpath/home-fi" "Unusual HOME: tab-completion"
-
-    # File transfer, remote to local.
-    exec mkdir -p $dirpath
-    send_cmd ".copy $dirpath/home-file.tmp local:$dirpath/" "" 8
-    check [file exists "$dirpath/home-file.tmp"] "Unusual HOME: .copy remote to local"
-
-    # Clean up.
-    exec rm -rf $dirpath
-    send_cmd "rm -rf $dirpath && echo _OK2_" "_OK2_"
-    send_cmd "exit" "Connection to $host closed." 5
-}
-
-set env(HOME) $real_home
-file delete -force $odd_home
-
-if {$FAILURES > 0} {
-    puts "\n❌ $FAILURES check(s) failed."
-    exit 1
-}
-puts "\n✅ All checks passed."
+finish
