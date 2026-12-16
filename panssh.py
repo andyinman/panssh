@@ -138,8 +138,8 @@ cat "$new" > "$file"
 UPLOAD_CONFLICT = 9
 
 COMMANDS = """
-  edit [+line] <file>            Edit a remote file in your local editor (ed)
-  view [+line] <file>            View a remote file in your local editor (vw)
+  edit <file>                    Edit a remote file in your local editor (ed)
+  view <file>                    View a remote file in your local editor (vw)
   copy <source>... <target>      Copy files to or from the remote (cp)
   copyr <source>... <target>     Copy directories and their contents (cr)
   rsync [options] <source>... <target>
@@ -530,13 +530,10 @@ class Session:
         self.interrupted = True
 
     def edit_command(self, name, *args):
-        line = 0
-        if args and re.fullmatch(r"\+[0-9]{1,9}", args[0]):
-            line, args = int(args[0]), args[1:]
         if len(args) != 1 or not args[0]:
-            message(f"Usage: {name} [+line] <file>")
+            message(f"Usage: {name} <file>")
             return False
-        return self.edit_file(args[0], line, name == "edit")
+        return self.edit_file(args[0], name == "edit")
 
     def copy_command(self, name, *args):
         """Copy files with rsync. Returns success."""
@@ -616,7 +613,7 @@ class Session:
         return [prefix + name[len(full):] for name in names
                 if name.startswith(full) and name.isprintable()]
 
-    def edit_file(self, path, line, writable):
+    def edit_file(self, path, writable):
         """Edit or view a remote file in the local editor. Returns success."""
         editor = find_editor()
         if not editor:
@@ -666,7 +663,7 @@ class Session:
                 if not writable:
                     local.chmod(0o400)
             try:
-                status = subprocess.call([*editor, *([f"+{line}"] if line else []), str(local)])
+                status = subprocess.call([*editor, str(local)])
             except OSError as error:
                 message(f"❌ Failed to run the editor: {error}")
                 return False

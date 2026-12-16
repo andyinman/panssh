@@ -183,10 +183,10 @@ editor {printf 'more' >> "$f"}
 try "edit: file set up" "printf 'x\\0\\377' > real.bin; chmod 640 real.bin; ln -s real.bin link; echo o\"\"k6\r" {ok6}
 back
 send "\x1d"; expect "panssh> "; sleep 0.1
-send "ed\t"; sleep 0.3; send "+42 li\t"; sleep 1
+send "ed\t"; sleep 0.3; send "li\t"; sleep 1
 send "\r"; back "edit: command and file name completed"
 try "edit: exact content, permissions and symlink kept" "echo \"<\$(od -An -c real.bin | tr -d ' ') \$(stat -c %a real.bin) \$(readlink link)>\"\r" {<x\\0377more 640 real.bin>}
-check [string equal [exec cat "$home/args"] "args: --opt +42"] "edit: editor options and line number"
+check [string equal [exec cat "$home/args"] "args: --opt"] "edit: editor options"
 back
 
 editor {true}
