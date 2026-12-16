@@ -59,6 +59,6 @@ PANSSH_HOST=mysite.dev tests/panssh-test.exp
 - PanSSH commands: update `COMMANDS`, `run_command`, `LocalPrompt.COMMANDS`, the remote
   hint list in `REMOTE_RC` and `README.md`.
 - Version: update `VERSION` in `panssh`, plus "Recent changes" in `README.md` for a release.
-- Users download from the `latest` tag, and Lando installs from the `lando` branch,
-  so moving either one is a release. Don't do so unless asked.
+- Users download from the `latest` tag, and so does the Lando setup, so moving it is a
+  release. Don't do so unless asked.
 - Development happens on `dev`; `main` is the PR target.

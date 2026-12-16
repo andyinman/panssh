@@ -45,4 +45,4 @@ command can also be run from a script with `-d` (`--do`).
 5. Try `edit` with real editors (the tests use a fake one), and the local prompt while
    vim is open on the remote.
 6. Release 2.0.0: version number, "Recent changes" in `README.md`, then move the `latest`
-   tag and the `lando` branch.
+   tag (normal downloads and Lando both use it).

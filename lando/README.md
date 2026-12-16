@@ -11,7 +11,7 @@ This file is an optional part of the [PanSSH](https://github.com/andyinman/panss
 1. Either clone the [PanSSH repository](https://github.com/andyinman/panssh) or download `.lando.panssh.yml` directly:
 
 ```
-curl -so .lando.panssh.yml https://raw.githubusercontent.com/andyinman/panssh/refs/heads/lando/lando/.lando.panssh.yml
+curl -fsSo .lando.panssh.yml https://raw.githubusercontent.com/andyinman/panssh/refs/tags/latest/lando/.lando.panssh.yml
 ```
 2. Place `.lando.panssh.yml` in the same location as your application's `.lando.yml` file.
 

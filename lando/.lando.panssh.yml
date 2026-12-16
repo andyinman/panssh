@@ -14,7 +14,7 @@ services:
     build_as_root:
       - echo "PanSSH installation..."
       # PanSSH script.
-      - curl -so /usr/local/bin/panssh https://raw.githubusercontent.com/andyinman/panssh/refs/heads/lando/panssh
+      - curl -fsSo /usr/local/bin/panssh https://raw.githubusercontent.com/andyinman/panssh/refs/tags/latest/panssh
       - chmod +x /usr/local/bin/panssh
       # Python to run it, rsync for copying files, bash tab-completion support and a basic editor.
       - apt-get -qqq update && apt-get -qqq install python3 rsync bash-completion nano
@@ -22,7 +22,7 @@ services:
       #   For this to work, we would have to either uncomment /etc/bash.bashrc "enable bash completion" section,
       #   or include the equivalent in ~/.bashrc or some other suitable location.
       # - mkdir -p /usr/local/share/bash-completion/completions
-      # - curl -so /usr/share/bash-completion/completions/panssh https://raw.githubusercontent.com/andyinman/panssh/refs/heads/lando/bash-completion/panssh
+      # - curl -fsSo /usr/share/bash-completion/completions/panssh https://raw.githubusercontent.com/andyinman/panssh/refs/tags/latest/bash-completion/panssh
       - echo "PanSSH installation complete."
     build:
       # Run terminus (if available) to create the .panssh.sites file.
