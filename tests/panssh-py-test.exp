@@ -10,9 +10,19 @@ set timeout 15
 set stty_init "rows 40 cols 111"
 set FAILURES 0
 set results {}
+# Names are unique to this run, so that runs can't interfere with each other.
+set id [pid]
+set T "/tmp/panssh-py-test-$id"
+
+# The sessions' output goes to a log file, not to our terminal, which their
+# control sequences (and our terminal's replies to them) would otherwise upset.
+set logfile "/tmp/panssh-py-test-$id.log"
+log_user 0
+log_file -noappend $logfile
+puts "Testing on $host. Session output is logged in $logfile\n"
 
 # Use a temporary HOME, so that the real command history isn't touched.
-set home "/tmp/panssh py test 100%"
+set home "/tmp/panssh py test 100% $id"
 file delete -force $home
 file mkdir $home
 file copy "$env(HOME)/.panssh.sites" "$home/.panssh.sites"
@@ -31,7 +41,9 @@ proc editor {action} { global home; write_file "$home/action" $action }
 
 proc check {ok description} {
     global FAILURES results
-    lappend results "[expr {$ok ? "✅" : "❌ FAILED:"}] $description"
+    set line "[expr {$ok ? "✅" : "❌ FAILED:"}] $description"
+    lappend results $line
+    puts $line
     if {!$ok} { incr FAILURES }
 }
 # Send text, then check that the pattern (regexp) appears.
@@ -69,15 +81,83 @@ proc remote {cmd} {
     catch {exec ./panssh.py $host $cmd 2>/dev/null} output
     return $output
 }
-proc start {} {
+# Start a session. Without one, the remaining tests would only time out.
+proc start {description} {
     global host spawn_id spawn_out
     uplevel #0 {spawn ./panssh.py $host}
-    expect -re {Connected to .*\$ $} { return 1 } timeout { return 0 } eof { return 0 }
+    expect -re {Connected to .*\$ $} {} timeout {
+        check 0 $description; finish "Stopped: no session."
+    } eof {
+        check 0 $description; finish "Stopped: no session."
+    }
+    check 1 $description
+    # Note its socket directory and remote directory, from the running ssh's
+    # command line, to check later that they were removed.
+    catch {exec pgrep -a -P [exp_pid]} children
+    if {[regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+)/ssh } $children - dir]} {
+        lappend ::socket_dirs $dir
+    } else { check 0 "$description: socket directory found" }
+    if {[regexp {(/[^ ']+/\.panssh-[0-9a-f]{16})/rc} $children - dir]} {
+        lappend ::remote_dirs $dir
+    } else { check 0 "$description: remote directory found" }
 }
+# Wait for the session to end, after it was told to or its terminal was closed.
+# Returns the result of wait. If it doesn't end, it's killed rather than waited
+# for forever.
+proc end_session {{seconds 30}} {
+    global spawn_id
+    set pid [exp_pid]
+    # Not if the test has closed its terminal already.
+    catch {expect -timeout $seconds eof {} timeout { catch {close} }}
+    for {set i 0} {$i < $seconds * 10} {incr i} {
+        # Still ours until waited for, even after exiting (as a zombie).
+        if {[catch {exec ps -o stat= -p $pid} stat] || [string match Z* $stat]} {
+            return [wait]
+        }
+        after 100
+    }
+    check 0 "Session ends (killed after $seconds seconds)"
+    catch {exec kill -9 $pid}
+    return [wait]
+}
+# Clean up, show the results and exit, also when interrupted.
+proc finish {{reason ""}} {
+    global FAILURES results home T edit_dirs_before socket_dirs remote_dirs logfile spawn_id
+    trap SIG_DFL {SIGINT SIGTERM SIGHUP}
+    if {$reason ne ""} {
+        puts "\n$reason"
+        incr FAILURES
+        if {[info exists spawn_id] && ![catch {exp_pid}]} { end_session 10 }
+    }
+    remote "rm -rf '$T' ~/tilde-test"
+    if {$reason eq ""} {
+        set left ""
+        if {[llength $remote_dirs] > 0} {
+            set left [remote "ls -d [join [lmap dir $remote_dirs {string cat ' $dir '}]] 2>/dev/null; true"]
+        }
+        check [expr {[llength $remote_dirs] > 0 && $left eq ""}] "No remote session files left"
+        check [expr {[llength [lmap dir $socket_dirs {expr {[file exists $dir] ? $dir : [continue]}}]] == 0}] "No local socket directories left"
+        check [string equal [edit_dirs] $edit_dirs_before] "No local temporary files left"
+    }
+    file delete -force $home
+    puts "\n\n===== RESULTS ====="
+    foreach line $results { if {![string match ✅* $line]} { puts $line } }
+    puts "\n[expr {[llength $results] - $FAILURES}] passed, $FAILURES failed."
+    if {$FAILURES > 0} {
+        puts "Session output: $logfile"
+    } else {
+        log_file
+        file delete $logfile
+    }
+    exit [expr {$FAILURES > 0}]
+}
+trap {finish "Interrupted."} {SIGINT SIGTERM SIGHUP}
 
-# The user may have other sessions open, so only look for new directories.
-proc local_dirs {} { return [lsort [glob -nocomplain -types d /tmp/panssh-????????]] }
-set dirs_before [local_dirs]
+# The user may have other sessions open, so only look at our own directories.
+set socket_dirs {}
+set remote_dirs {}
+proc edit_dirs {} { return [lsort [glob -nocomplain -types d /tmp/panssh-edit-*]] }
+set edit_dirs_before [edit_dirs]
 
 # ----- Non-interactive -----
 check [string equal [remote {printf '<%s>' "a  b" "it's" '$x' '100%'}] "<a  b><it's><\$x><100%>"] "Non-interactive: quoting"
@@ -89,8 +169,7 @@ catch {exec ./panssh.py [lindex [split $host .] 0].nosuchenv true 2>@1} - opts
 check [expr {[dict get $opts -code] != 0}] "Failed connection: non-zero status"
 
 # ----- Interactive -----
-check [start] "Connects and shows prompt"
-set T "/tmp/panssh-py-test"
+start "Connects and shows prompt"
 try "Starts in /code" "echo \"<\$PWD>\"\r" {</code>}
 try "Window size" "echo \"<\$(stty size)>\"\r" {<40 111>}
 try "Variables and functions persist (1)" "X=kept; f() { echo \"<\$X \$PWD>\"; }; mkdir -p '$T/dir  one'; cd '$T/dir  one'; echo o\"\"k1\r" {ok1}
@@ -123,11 +202,10 @@ try "Window resize" "echo \"<\$(stty size) \$COLUMNS>\"\r" {<50 90 90>}
 
 send "exit 7\r"
 expect "closed." {} timeout {}
-expect eof
-check [expr {[lindex [wait] 3] == 7}] "Exit status of session"
+check [expr {[lindex [end_session] 3] == 7}] "Exit status of session"
 
 # ----- Local prompt -----
-check [start] "Session for local commands connects"
+start "Session for local commands connects"
 set E "$T/edit"
 try "Local: set up" "mkdir -p $E; cd $E; r() { echo \"<\$(cat \"\$@\")>\"; }; echo o\"\"k4\r" {ok4}
 back
@@ -280,7 +358,7 @@ leave
 editor {echo 'work in progress' > "$f"; echo READY; sleep 20}
 local "edit: editor open when terminal closes" "edit closing" {READY}
 close
-catch {wait}
+end_session
 sleep 2
 check [string equal [exec cat {*}[glob -nocomplain "$home/.panssh/unsaved/*/closing"] /dev/null] "work in progress"] "edit: terminal closed, changes kept"
 
@@ -288,7 +366,7 @@ check [string equal [exec cat {*}[glob -nocomplain "$home/.panssh/unsaved/*/clos
 set LD "$home/local dir"
 file mkdir "$LD/tree/sub"
 write_file "$LD/up 1.txt" "one"; write_file "$LD/up 2.txt" "two"; write_file "$LD/tree/sub/it's" "deep"
-check [start] "Session for copying connects"
+start "Session for copying connects"
 set C "$T/copy  dir"
 try "copy: set up" "mkdir -p '$C/empty'; cd '$C'; r() { echo \"<\$(cat \"\$@\")>\"; }; echo remote > \"it's \\\$1.txt\"; echo a > a1.log; echo b > a2.log; echo o\"\"k20\r" {ok20}
 back
@@ -359,57 +437,45 @@ back
 try ".ls: exit status" "false\recho \"<\$?>\"\r" {<1>}
 back
 try ".ls: disable" ".ls; cd ..; echo o\"\"k23\r" {auto-ls disabled\s+ok23\s+\S*\x1b}
-send "exit\r"; expect eof; wait
+send "exit\r"; end_session
 
 # ----- A different key -----
 set env(PANSSH_KEY) "^G"
-check [start] "PANSSH_KEY: connects"
+start "PANSSH_KEY: connects"
 send "\x07"
 expect "panssh> " { check 1 "PANSSH_KEY: opens local prompt" } timeout { check 0 "PANSSH_KEY: opens local prompt" }
 sleep 0.1; send "\r"; back
-send "echo last-command\rexit\r"; expect eof; wait
+send "echo last-command\rexit\r"; end_session
 unset env(PANSSH_KEY)
 
 # ----- History, kept locally -----
-check [start] "Second session connects"
+start "Second session connects"
 try "History from previous session" "\033\[A" {exit}
 send "\025"
 try "Search older history" "echo \"<\$(history | grep -c '\[v\]im -u')>\"\r" {<1>}
-send "exit\r"; expect eof; wait
+send "exit\r"; end_session
 
 # ----- Terminal closed while a command is running -----
-check [start] "Third session connects"
-try "Terminal closed (start command)" "echo st\"\"arted; sleep 4321\r" {started}
+start "Third session connects"
+try "Terminal closed (start command)" "echo st\"\"arted; sleep 4321$id\r" {started}
 sleep 1
-check [string equal [remote "pgrep -fxc 'sleep 4321'"] 1] "Terminal closed: command was running"
+check [string equal [remote "pgrep -fxc 'sleep 4321$id'"] 1] "Terminal closed: command was running"
 close
-catch {wait}
+end_session
 sleep 1
-check [string match "0*" [remote "pgrep -fxc 'sleep 4321'"]] "Terminal closed: command was stopped"
+check [string match "0*" [remote "pgrep -fxc 'sleep 4321$id'"]] "Terminal closed: command was stopped"
 
 # ----- SSH connection lost while a command is running -----
-check [start] "Fourth session connects"
-try "Connection lost (start command)" "echo st\"\"arted; sleep 4322\r" {started}
+start "Fourth session connects"
+try "Connection lost (start command)" "echo st\"\"arted; sleep 4322$id\r" {started}
 # Kill only this session's shared connection: other PanSSH sessions may be open.
 set args [exec pgrep -a -P [exp_pid]]
 if {![regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+/ssh) } $args - socket]} {
-    puts "\n❌ Could not find this session's connection: $args"
-    exit 1
+    finish "Could not find this session's connection: $args"
 }
 exec pkill -9 -f "^ssh: $socket \\\[mux\\\]"
 expect "closed." { check 1 "Connection lost: session ends" } timeout { check 0 "Connection lost: session ends" }
-expect eof
-wait
-check [string match "0*" [remote "pgrep -fxc 'sleep 4322'"]] "Connection lost: command was stopped"
+end_session
+check [string match "0*" [remote "pgrep -fxc 'sleep 4322$id'"]] "Connection lost: command was stopped"
 
-# ----- Nothing left behind -----
-remote "rm -rf $T ~/tilde-test"
-check [string equal [remote "ls -A ~ | grep -c '^.panssh-\[0-9a-f\]\\{16\\}\$'; true"] 0] "No remote session files left"
-check [string equal [local_dirs] $dirs_before] "No local socket directories left"
-check [expr {[llength [glob -nocomplain /tmp/panssh-edit-*]] == 0}] "No local temporary files left"
-file delete -force $home
-
-puts "\n\n===== RESULTS ====="
-foreach line $results { puts $line }
-puts "\n$FAILURES failed."
-exit [expr {$FAILURES > 0}]
+finish

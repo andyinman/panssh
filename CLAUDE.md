@@ -19,10 +19,16 @@ PANSSH_HOST=mysite.dev tests/panssh-py-test.exp
 ```
 - Run from the repo root. It takes several minutes, and uses a **real Pantheon site**
   (default `ngd11.dev`), creating and deleting files in its `/tmp`.
-- It uses a temporary HOME and a fake editor. Results are listed at the end.
+- It uses a temporary HOME and a fake editor. Each check is shown as it runs, and
+  failures are listed again at the end.
+- The sessions' output goes to `/tmp/panssh-py-test-<pid>.log`, never to the terminal,
+  whose state their control sequences would change. The log is kept only if a check fails.
+- Names are unique to each run (by expect's PID), so runs can't interfere. A session
+  which doesn't end is killed after 30 seconds, rather than waited for.
+- Ctrl-C (or SIGTERM) ends the open session and removes the test's files, local and remote.
+  After `kill -9`, clean up its processes and files yourself.
 - Most failures so far were mistakes in the tests: patterns which match the echoed
   command, or keys sent before the prompt was ready. Look at the output before deciding.
-  If a run is stopped early, clean up its processes and files, local and remote.
 
 ### How it works
 - Remote commands run as `echo <quoted script> | bash`, as Pantheon refuses commands
