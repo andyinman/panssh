@@ -278,7 +278,7 @@ check [expr {![file exists "$home/forged"]}] "Security: editor not opened"
 # ----- edit and view -----
 editor {echo created > "$f"}
 local "edit: create a file, awkward name" "edit \"a  b's \\\$x.txt\"" {\r\n}
-back
+leave
 try "edit: new file's content" "r \"a  b's \\\$x.txt\"\r" {<created>}
 
 editor {printf 'more' >> "$f"}
@@ -286,47 +286,50 @@ try "edit: file set up" "printf 'x\\0\\377' > real.bin; chmod 640 real.bin; ln -
 back
 send "\x1d"; expect "panssh> "; sleep 0.1
 send "ed\t"; sleep 0.3; send "li\t"; sleep 1
-send "\r"; back "edit: command and file name completed"
+send "\r"; leave "edit: command and file name completed"
 try "edit: exact content, permissions and symlink kept" "echo \"<\$(od -An -c real.bin | tr -d ' ') \$(stat -c %a real.bin) \$(readlink link)>\"\r" {<x\\0377more 640 real.bin>}
 check [string equal [exec cat "$home/args"] "args: --opt"] "edit: editor options"
 back
 
 editor {true}
 local "edit: unchanged file" "edit real.bin" {has not changed}
-back
+leave
 local "edit: new file not saved" "edit never" {has not changed}
-back
+leave
 try "edit: new file not created" "ls never; echo \"<\$?>\"\r" {<2>}
 back
 
 editor {printf 'Type: '; read -r x; echo "got $x" > "$f"}
 local "edit: editor starts" "edit keys" {Type: }
-send "hello\r"; back "edit: returns to the remote prompt"
+send "hello\r"; leave "edit: returns to the local prompt"
 try "edit: keyboard went to the editor" "r keys\r" {<got hello>}
 
 editor {trap 'echo interrupted > "$f"; exit 0' INT; echo READY; sleep 20}
 back
 local "edit: editor ready for Ctrl-C" "edit int" {READY}
-sleep 0.5; send "\003"; back "edit: session continues after Ctrl-C"
+sleep 0.5; send "\003"; leave "edit: session continues after Ctrl-C"
 try "edit: Ctrl-C went to the editor" "r int\r" {<interrupted>}
 
 editor {sleep 4; echo EDITOR-DONE}
 try "edit: background output set up" "(sleep 2; echo LA\"\"TE) &\r" {\[1\]}
 back
-local "edit: remote output held back while editing" "edit keys" {EDITOR-DONE.*LATE}
-send "\r"; back
+local "edit: editor finished" "edit keys" {EDITOR-DONE}
+expect -re {LATE|panssh> } { check [string equal $expect_out(0,string) "panssh> "] "edit: remote output held back while editing" }
+sleep 0.1
+try "edit: remote output shown afterwards" "\r" {LATE}
+back
 
 try "Completion: set up" "touch 'my file' \"it's\" \$'ev\\eil'; mkdir -p 'sub dir'; touch 'sub dir/inner'; touch ~/tilde-test; echo o\"\"k7\r" {ok7}
 editor {echo "name:<${f##*/}>"}
+back
+send "\x1d"
 foreach {typed name} [list "my" "my file" "it\\'" "it's" "\"my f" "my file" "sub\tin" "inner" "~/tilde-t" "tilde-test"] {
-    back
-    send "\x1d"; expect "panssh> "; sleep 0.1
+    expect "panssh> "; sleep 0.1
     send "view "
     foreach part [split $typed "\t"] { send "$part\t"; sleep 1 }
     try "Completion: $name ([string map {\t <Tab>} $typed])" "\r" "name:<$name>"
 }
-back
-send "\x1d"; expect "panssh> "; sleep 0.1
+expect "panssh> "; sleep 0.1
 send "view ev\t"; sleep 1
 try "Completion: name with control character not offered" "\r" {File not found}
 leave
@@ -338,11 +341,11 @@ send "view al"; send "\t"; sleep 1; send "\t"; sleep 1
 try "Completion: several matches are listed" "\t" {\nal 1  al 2\r\npanssh> view al}
 send "2\t"; sleep 1
 try "Completion: one of several matches" "\r" "name:<al 2>"
-back
+leave
 
 editor {chmod u+w "$f"; echo changed > "$f"; cat "$f"}
 local "view: opens file" "view keys" {changed}
-back
+leave
 try "view: doesn't upload" "r keys\r" {<got hello>}
 back
 local "view: missing file" "view nosuch" {File not found}
@@ -357,7 +360,7 @@ try "edit: file not writable, set up" "chmod 444 keys; echo o\"\"k8\r" {ok8}
 back
 local "edit: file not writable" ".edit keys" {View it instead}
 try "edit: view it instead" "\r" {changed}
-back
+leave
 
 editor "echo mine > \"\$f\"; ./panssh.py $host 'echo theirs > $E/conflict'"
 try "edit: conflict set up" "echo old > conflict; echo o\"\"k9\r" {ok9}
@@ -370,7 +373,7 @@ check [string equal [exec cat {*}[glob "$home/.panssh/unsaved/*/conflict"]] "min
 try "edit: conflict set up again" "echo old > conflict; echo o\"\"k10\r" {ok10}
 back
 local "edit: conflict again" "edit conflict" {Overwrite it\? \[n\] }
-send "y\r"; back
+send "y\r"; leave
 try "edit: overwritten" "r conflict\r" {<mine>}
 
 editor "echo lost > \"\$f\"; ./panssh.py $host 'chmod 444 $E/readonly'"
@@ -396,33 +399,33 @@ try "copy: set up" "mkdir -p '$C/empty'; cd '$C'; r() { echo \"<\$(cat \"\$@\")>
 back
 
 local "copy: remote to local" "copy \"it's \\\$1.txt\" 'local:$LD/'" {100%}
-back "copy: returns to the remote prompt"
+leave "copy: local prompt stays open afterwards"
 check [string equal [exec cat "$LD/it's \$1.txt"] "remote"] "copy: remote to local, content"
 local "copy: local to remote" "copy 'local:~/local dir/up 1.txt' renamed\\ file" {100%}
-back
+leave
 try "copy: local to remote, content" "r renamed\\ file\r" {<one>}
 back
 local "copy: local pattern" "cp 'local:$LD/up*' empty/" {up 2}
-back
+leave
 try "copy: local pattern, files" "echo \"<\$(ls -m empty)>\"\r" {<up 1.txt, up 2.txt>}
 back
 local "copy: remote pattern" "copy *.log 'local:$LD/tree/'" {a2.log}
-back
+leave
 check [string equal [lsort [glob -tails -directory "$LD/tree" *.log]] "a1.log a2.log"] "copy: remote pattern, files"
 
 local "copyr: directory to remote" "copyr 'local:$LD/tree' ./" {sub/it's}
-back
+leave
 try "copyr: directory to remote, content" "r \"tree/sub/it's\"\r" {<deep>}
 back
 local "copyr: final / copies only the contents" "cr 'local:$LD/tree/' contents/" {sub/it's}
-back
+leave
 try "copyr: final /, content" "r \"contents/sub/it's\"\r" {<deep>}
 back
 local "copyr: directory from remote" "copyr tree 'local:$LD/back/'" {sub/it's}
-back
+leave
 check [string equal [exec cat "$LD/back/tree/sub/it's"] "deep"] "copyr: directory from remote, content"
 local "rsync: own options" "rsync -rv --exclude '*.log' tree 'local:$LD/ex/'" {sent .* bytes}
-back
+leave
 check [expr {[file exists "$LD/ex/tree/sub/it's"] && ![file exists "$LD/ex/tree/a1.log"]}] "rsync: option with separate value"
 
 local "copy: both remote" "copy a1.log b" {must start with local:}
@@ -437,7 +440,7 @@ leave
 send "\x1d"; expect "panssh> "; sleep 0.1
 send "copy a1\t"; sleep 1; send "loc\t"; sleep 1; send "~/local\\ d\t"; sleep 0.5; send "ba\t"; sleep 0.5
 try "copy: completion of remote and local names" "\r" {copy a1\.log local:~/local\\ dir/back/.*100%}
-back
+leave
 check [file exists "$LD/back/a1.log"] "copy: completed command worked"
 
 try "copy: large file set up" "head -c 20M /dev/zero > big; echo o\"\"k21\r" {ok21}

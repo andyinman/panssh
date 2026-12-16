@@ -475,7 +475,7 @@ class Session:
             pass  # The terminal has gone.
 
     def local_command(self):
-        """Run PanSSH commands until one succeeds, or an empty line is entered.
+        """Run PanSSH commands until an empty line, Ctrl-D or send-key is entered.
 
         Returns True if the key itself should be sent to the remote.
         """
@@ -491,8 +491,8 @@ class Session:
                 if words is None or words == ["send-key"]:
                     break
                 try:
-                    if words and self.run_command(*words):
-                        break
+                    if words:
+                        self.run_command(*words)
                 except KeyboardInterrupt:
                     pass  # Just before the command started.
         finally:
@@ -503,7 +503,7 @@ class Session:
         return words is not None and words == ["send-key"]
 
     def run_command(self, name, *args):
-        """Run one PanSSH command. Returns whether to leave the local prompt."""
+        """Run one PanSSH command. Returns success."""
         name = name.lstrip(".")  # As in earlier versions.
         name = ALIASES.get(name, name)
         # Ctrl-C now applies to local programs, so we only take note of it. Not
@@ -513,6 +513,7 @@ class Session:
         try:
             if name == "help":
                 message(HELP.format(key=self.key_name))
+                return True
             elif name in ("edit", "view"):
                 return self.edit_command(name, *args)
             elif name in COPY_OPTIONS:
@@ -611,8 +612,7 @@ class Session:
         words = split_line(words[0]) if len(words) == 1 else words
         if not words:
             return 1
-        success = self.run_command(*words) or words[0].lstrip(".") == "help"
-        return 130 if self.interrupted else 0 if success else 1
+        return 130 if self.interrupted else 0 if self.run_command(*words) else 1
 
     def remote_path(self, path):
         """Expand ~/ in a path typed at the local prompt."""

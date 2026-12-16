@@ -38,8 +38,8 @@ PANSSH_HOST=mysite.dev tests/panssh-py-test.exp
   redrawing, file transfers, completion and cleanup.
 - Each session has a remote directory (`~/.panssh-<random>`) with its init file, history,
   PID and terminal name. It's removed at the end.
-- Ctrl-] opens the local prompt. It stays open until a command succeeds, or an empty line
-  or Ctrl-D is entered. `help` and errors keep it open.
+- Ctrl-] opens the local prompt. It stays open after each command, until an empty line,
+  Ctrl-D or the key again (`send-key`) is entered.
 
 ### Rules
 - **The remote is not trusted.** The site's PHP runs as the same user as our shell, so
