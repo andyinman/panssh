@@ -99,9 +99,12 @@ cd /code
 
 # Start of scripts which use the interactive shell's current directory.
 CD_SHELL = 'cd -P "/proc/$(cat @DIR@/pid)/cwd" || exit 1\n'
+# Instead, without an interactive shell (--do): where a session would start.
+CD_START = "cd /code || exit 1\n"
 
+# These start in the current directory, given by Session.cd_script().
 # Reports the state of a file and its full path, with symlinks resolved.
-INSPECT = CD_SHELL + r"""
+INSPECT = r"""
 file=$(realpath -m -- @FILE@) || exit 1
 if [ -e "$file" ]; then
     if [ ! -f "$file" ]; then state=irregular
@@ -115,7 +118,7 @@ printf '%s %s' "$state" "$file"
 """
 
 # Lists file names starting with the given text, NUL-terminated.
-COMPLETE = CD_SHELL + r"""
+COMPLETE = r"""
 shopt -s nullglob
 for name in @PREFIX@*; do
     [ -d "$name" ] && name+=/
@@ -127,7 +130,8 @@ done | head -z -n 1000
 # its permissions, rather than replacing it.
 UPLOAD = r"""
 sum() { sha256sum | cut -c1-64; }
-file=@FILE@ new=@DIR@/upload
+file=@FILE@
+new=$(mktemp) || exit 1
 trap 'rm -f "$new"' EXIT
 cat <&3 > "$new" && [ "$(sum < "$new")" = @NEW@ ] || exit 1
 current=none
@@ -160,7 +164,7 @@ HELP = ("\nPanSSH commands:\n" + COMMANDS
 
 
 LOCAL = "local:"
-COPY_OPTIONS = {"copy": ["-tzP"], "copyr": ["-rtzP"], "rsync": []}
+COPY_OPTIONS = {"copy": ["-tz", "--partial"], "copyr": ["-rtz", "--partial"], "rsync": []}
 ALIASES = {"ed": "edit", "vw": "view", "cp": "copy", "cr": "copyr", "rs": "rsync"}
 # Common rsync options whose value can be the next word, so isn't a path to copy.
 RSYNC_VALUE_OPTIONS = {
@@ -299,12 +303,7 @@ class LocalPrompt:
             return None
         if readline and line != "send-key":
             readline.add_history(line)
-        # The added space ends the last word, leaving an empty one to remove.
-        words, _, unmatched = split_words(line + " ")
-        if unmatched:
-            message("❌ Unmatched quote.")
-            return []
-        return words[:-1]
+        return split_line(line)
 
     def complete(self, line, state):
         if state == 0:
@@ -354,6 +353,7 @@ class Session:
         self.site, self.env = site, env
         self.history_file = STORAGE_DIR / f"{site}.{env}.history"
         self.remote_dir = f"{REMOTE_HOME}/.panssh-{secrets.token_hex(8)}"
+        self.shell_running = False
         self.resized = threading.Event()
         self.stdin = sys.stdin.fileno()
         self.saved_tty = None
@@ -365,6 +365,7 @@ class Session:
 
     def run(self):
         """Run the session, return its exit status."""
+        self.shell_running = True
         self.prepare()
         interrupted = True
         try:
@@ -561,7 +562,7 @@ class Session:
 
         # This also reconnects if necessary, so that rsync can share the connection.
         result = self.connection.run(
-            fill(CD_SHELL, DIR=quote(self.remote_dir)) + "pwd", stdout=subprocess.PIPE)
+            self.cd_script() + "pwd", stdout=subprocess.PIPE)
         directory = os.fsdecode(result.stdout).rstrip("\n")
         if self.interrupted:
             message("🟡 Copy interrupted.")
@@ -581,7 +582,10 @@ class Session:
                 path = os.path.join(directory, self.remote_path(path))
                 resolved.append(f"{self.connection.target}:{path}")
         status = subprocess.call(
-            ["rsync", "-e", self.connection.rsync_shell(), *COPY_OPTIONS[name], *options, *resolved])
+            ["rsync", "-e", self.connection.rsync_shell(), *COPY_OPTIONS[name],
+             # Not in a script's output (--do).
+             *(["--progress"] if name != "rsync" and sys.stdout.isatty() else []),
+             *options, *resolved])
         if status != 0:
             message("🟡 Copy interrupted." if self.interrupted
                     else f"❌ rsync failed (status {status}).")
@@ -598,6 +602,18 @@ class Session:
             f' cols {size.columns}; stty -F "$tty" rows {size.lines}',
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+    def cd_script(self):
+        """Return the start of a script which needs the remote current directory."""
+        return fill(CD_SHELL, DIR=quote(self.remote_dir)) if self.shell_running else CD_START
+
+    def do(self, words):
+        """Run one PanSSH command from the command line (--do). Returns the exit status."""
+        words = split_line(words[0]) if len(words) == 1 else words
+        if not words:
+            return 1
+        success = self.run_command(*words) or words[0].lstrip(".") == "help"
+        return 130 if self.interrupted else 0 if success else 1
+
     def remote_path(self, path):
         """Expand ~/ in a path typed at the local prompt."""
         return REMOTE_HOME + path[1:] if path == "~" or path.startswith("~/") else path
@@ -606,7 +622,7 @@ class Session:
         """Return remote file names starting with prefix, for completion."""
         full = self.remote_path(prefix)
         result = self.connection.run(
-            fill(COMPLETE, DIR=quote(self.remote_dir), PREFIX=quote(full)),
+            self.cd_script() + fill(COMPLETE, PREFIX=quote(full)),
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10)
         names = [os.fsdecode(name) for name in result.stdout.split(b"\0")[:-1]]
         # Control characters in a name could affect the terminal.
@@ -623,7 +639,7 @@ class Session:
         # The local file name comes from what was typed, not from the remote.
         name = re.sub(r"[\x00-\x1f\x7f]", "_", os.path.basename(path))
         result = self.connection.run(
-            fill(INSPECT, DIR=quote(self.remote_dir), FILE=quote(self.remote_path(path))),
+            self.cd_script() + fill(INSPECT, FILE=quote(self.remote_path(path))),
             stdout=subprocess.PIPE)
         state, _, path = os.fsdecode(result.stdout).partition(" ")
         problem = {
@@ -690,8 +706,8 @@ class Session:
         expected = "none" if original is None else hashlib.sha256(original).hexdigest()
         while True:
             result = self.connection.run(
-                fill(UPLOAD, FILE=quote(path), DIR=quote(self.remote_dir),
-                     NEW=hashlib.sha256(content).hexdigest(), EXPECTED=expected),
+                fill(UPLOAD, FILE=quote(path), NEW=hashlib.sha256(content).hexdigest(),
+                     EXPECTED=expected),
                 input=content)
             if result.returncode == UPLOAD_CONFLICT:
                 if not ask("🟡 The remote file was changed while you were editing."
@@ -827,6 +843,16 @@ def split_words(line):
     return words + [word], start, bool(quoted)
 
 
+def split_line(line):
+    """Return the words of a typed command, or [] after an unmatched quote."""
+    # The added space ends the last word, leaving an empty one to remove.
+    words, _, unmatched = split_words(line + " ")
+    if unmatched:
+        message("❌ Unmatched quote.")
+        return []
+    return words[:-1]
+
+
 def escape(name):
     """Quote a name with backslashes, as bash does when completing."""
     return re.sub(r"([^\w@%+=:,./~-])", r"\\\1", name)
@@ -888,7 +914,8 @@ def usage():
         key = "Ctrl-]"
     return (f"\n{VERSION}\n\nUsage examples:\n\n  {name} site.env\n  {name} site.env \"commands\"\n"
             f"  {name} site.env < script.sh\n  echo \"commands\" | {name} site.env\n"
-            f"\nIn an interactive session, press {key} for PanSSH commands:\n"
+            f"  {name} site.env -d copy settings.php local:backup/\n"
+            f"\nPanSSH commands: press {key} in an interactive session, or give one after -d (--do).\n"
             + COMMANDS.format(key=key) + "\n" + KEY_NOTES
             + "\nTo create or update your available sites configuration, run:\n" + sites_command())
 
@@ -908,8 +935,13 @@ def main():
     connection = Connection(find_site_id(site), env)
     STORAGE_DIR.mkdir(mode=0o700, exist_ok=True)
 
+    # A PanSSH command, for scripts, is run as if typed at the local prompt.
+    do = sys.argv[3:] if sys.argv[2:3] in (["-d"], ["--do"]) else None
+    if do == []:
+        raise SystemExit(usage())
+
     # Non-interactive: commands from the command line or stdin.
-    if len(sys.argv) > 2 or not sys.stdin.isatty():
+    if do is None and (len(sys.argv) > 2 or not sys.stdin.isatty()):
         commands = " ".join(sys.argv[2:]) if len(sys.argv) > 2 else sys.stdin.read()
         return connection.run(f"{REMOTE_ENV}; {commands}").returncode
 
@@ -920,6 +952,8 @@ def main():
     signal.signal(signal.SIGTERM, exit_on_signal)
     try:
         connection.share()
+        if do is not None:
+            return Session(connection, site, env, key).do(do)
         status = connection.run("exit").returncode
         if status != 0:
             message(f"\n{VERSION}: Failed to connect to {site}.{env}\n")

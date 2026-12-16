@@ -46,6 +46,8 @@ remote functions sent requests to PanSSH, was dropped for this reason.
 Interactive sessions, window resizing, history, cleanup, non-interactive mode, local
 prompt with completion, `edit`, `view`, `copy`, `copyr`, `rsync`, `help`. Also `.ls`,
 which stays a command of the remote shell, as it does nothing locally.
+Any PanSSH command can also be run from a script: `panssh site.env -d copy <source> <target>`
+(or `--do`), with relative remote paths starting from `/code`.
 
 ### To do
 1. **Mac support.** Nothing has been run on macOS yet. Andy has a Mac, which is to be
