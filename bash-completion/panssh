@@ -16,7 +16,8 @@ _panssh_completions() {
   local name_part env_part
   local default_envs="dev test live"
 
-  [[ -r "$sites_file" ]] || return 0
+  # Only the first argument is site.env.
+  [[ $COMP_CWORD -eq 1 && -r "$sites_file" ]] || return 0
 
   if [[ "$cur" == *.* ]]; then
     name_part="${cur%%.*}"

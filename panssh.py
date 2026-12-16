@@ -358,7 +358,7 @@ class Session:
         self.stdin = sys.stdin.fileno()
         self.saved_tty = None
         self.key = key
-        self.key_name = f"Ctrl-{chr(key[0] | 0x40)}"
+        self.key_name = key_name(key)
         self.bracketed_paste = False
         self.interrupted = False
         self.local_prompt = LocalPrompt(self.list_files, key)
@@ -500,7 +500,7 @@ class Session:
                 write_all(1, b"\x1b[?2004h")
         self.raw_mode()
         self.redraw()
-        return words is not None and words == ["send-key"]
+        return words == ["send-key"]
 
     def run_command(self, name, *args):
         """Run one PanSSH command. Returns success."""
@@ -867,6 +867,10 @@ def local_key():
     return bytes([ord(name[1].upper()) & 0x1F])
 
 
+def key_name(key):
+    return f"Ctrl-{chr(key[0] | 0x40)}"
+
+
 def find_editor():
     """Return the editor command as a list of words, or None."""
     editor = os.environ.get("EDITOR", "").strip()
@@ -909,7 +913,7 @@ def sites_command():
 def usage():
     name = sys.argv[0] if sys.argv[0].startswith("./") else "panssh"
     try:
-        key = f"Ctrl-{chr(local_key()[0] | 0x40)}"
+        key = key_name(local_key())
     except SystemExit:
         key = "Ctrl-]"
     return (f"\n{VERSION}\n\nUsage examples:\n\n  {name} site.env\n  {name} site.env \"commands\"\n"

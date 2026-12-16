@@ -54,7 +54,9 @@ proc try {description text pattern} {
         timeout { check 0 "$description (timeout)" } \
         eof { check 0 "$description (session ended)" }
 }
-# Press Ctrl-], give a command at the local prompt, then check for the pattern.
+# Press Ctrl-] and wait for the local prompt.
+proc open_local {} { send "\x1d"; expect "panssh> "; sleep 0.1 }
+# Open the local prompt, give a command, then check for the pattern.
 proc local {description cmd pattern} {
     send "\x1d"
     expect "panssh> " {} timeout { check 0 "$description (no local prompt)"; return }
@@ -189,7 +191,7 @@ check [expr {[lindex [end_session] 3] == 0}] "--do: edit, status"
 check [string equal [remote "cat '$T/do/new'"] "edited"] "--do: edit, content"
 editor {cat "$f"}
 spawn ./panssh.py $host --do vw "$T/do/new"
-expect "edited" { check 1 "--do: view" } timeout { check 0 "--do: view (timeout)" }
+try "--do: view" "" {edited}
 check [expr {[lindex [end_session] 3] == 0}] "--do: view, status"
 
 # ----- Interactive -----
@@ -235,7 +237,7 @@ try "Local: set up" "mkdir -p $E; cd $E; r() { echo \"<\$(cat \"\$@\")>\"; }; ec
 back
 send "echo par"; sleep 0.5
 local "Local: help" "help" {PanSSH commands:.*PANSSH_KEY=[^\r]*\r}
-expect "panssh> " { check 1 "Local: prompt stays open after help" } timeout { check 0 "Local: prompt stays open after help" }
+try "Local: prompt stays open after help" "" {panssh> }
 sleep 0.1; send "\r"
 try "Local: partly typed remote command is redrawn" "" {\$ [^\r\n]*echo par}
 try "Local: partly typed remote command still works" "tial\"\"ly\r" {partially}
@@ -245,16 +247,16 @@ local "Local: unknown command" "rm x" {Unknown command: rm}
 expect "panssh> "; sleep 0.1
 try "Local: another command after an error" "edit 'x\r" {Unmatched quote}
 leave "Local: prompt stays open after errors"
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "junk"; sleep 0.2; send "\003"
 leave "Local: Ctrl-C clears the line, prompt stays open"
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "\x04"; back "Local: Ctrl-D returns to the remote prompt"
 try "Remote: hint for dot-commands" ".edit x\r" {Press Ctrl-\] first}
 back
 
 send "cat -v\r"; sleep 1
-send "\x1d"; expect "panssh> "; sleep 0.1; send "\x1d"
+open_local; send "\x1d"
 sleep 1
 try "Local: key pressed twice is sent to the remote" "\r" {\^\]}
 send "\003"; back
@@ -284,7 +286,7 @@ try "edit: new file's content" "r \"a  b's \\\$x.txt\"\r" {<created>}
 editor {printf 'more' >> "$f"}
 try "edit: file set up" "printf 'x\\0\\377' > real.bin; chmod 640 real.bin; ln -s real.bin link; echo o\"\"k6\r" {ok6}
 back
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "ed\t"; sleep 0.3; send "li\t"; sleep 1
 send "\r"; leave "edit: command and file name completed"
 try "edit: exact content, permissions and symlink kept" "echo \"<\$(od -An -c real.bin | tr -d ' ') \$(stat -c %a real.bin) \$(readlink link)>\"\r" {<x\\0377more 640 real.bin>}
@@ -336,7 +338,7 @@ leave
 
 try "Completion: several matches, set up" "touch 'al 1' 'al 2'; echo o\"\"k12\r" {ok12}
 back
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "view al"; send "\t"; sleep 1; send "\t"; sleep 1
 try "Completion: several matches are listed" "\t" {\nal 1  al 2\r\npanssh> view al}
 send "2\t"; sleep 1
@@ -437,7 +439,7 @@ leave
 local "copy: missing file" "copy nosuch local:$T" {rsync failed}
 leave
 
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "copy a1\t"; sleep 1; send "loc\t"; sleep 1; send "~/local\\ d\t"; sleep 0.5; send "ba\t"; sleep 0.5
 try "copy: completion of remote and local names" "\r" {copy a1\.log local:~/local\\ dir/back/.*100%}
 leave
@@ -449,7 +451,7 @@ local "copy: large file starts" "rsync -P --bwlimit=500 big 'local:$LD/'" {[0-9]
 sleep 0.5
 try "copy: Ctrl-C stops the copy" "\003" {Copy interrupted}
 leave "copy: session continues after Ctrl-C"
-send "\x1d"; expect "panssh> "; sleep 0.1
+open_local
 send "rsync -P --bwlimit=500 big 'local:$LD/'\r"; sleep 0.04
 try "copy: Ctrl-C immediately" "\003" {Copy interrupted}
 leave
@@ -470,7 +472,7 @@ send "exit\r"; end_session
 set env(PANSSH_KEY) "^G"
 start "PANSSH_KEY: connects"
 send "\x07"
-expect "panssh> " { check 1 "PANSSH_KEY: opens local prompt" } timeout { check 0 "PANSSH_KEY: opens local prompt" }
+try "PANSSH_KEY: opens local prompt" "" {panssh> }
 sleep 0.1; send "\r"; back
 send "echo last-command\rexit\r"; end_session
 unset env(PANSSH_KEY)
@@ -501,7 +503,7 @@ if {![regexp {ControlPath=(/tmp/panssh-[A-Za-z0-9_]+/ssh) } $args - socket]} {
     finish "Could not find this session's connection: $args"
 }
 exec pkill -9 -f "^ssh: $socket \\\[mux\\\]"
-expect "closed." { check 1 "Connection lost: session ends" } timeout { check 0 "Connection lost: session ends" }
+try "Connection lost: session ends" "" {closed\.}
 end_session
 check [string match "0*" [remote "pgrep -fxc 'sleep 4322$id'"]] "Connection lost: command was stopped"
 
